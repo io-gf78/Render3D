@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <meta name="theme-color" content="#14181f" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <title>Passeggiata 3D da DWG</title>
+</head>
+<body>
+  <canvas id="view"></canvas>
+
+  <div id="topbar">
+    <label class="btn primary" for="file">Apri DWG</label>
+    <input id="file" type="file" accept=".dwg,.dxf" hidden />
+    <button class="btn" id="btnSample">Esempio</button>
+    <button class="btn" id="btnMode" disabled>Cammina</button>
+    <button class="btn icon" id="btnPanel" aria-label="Impostazioni">&#9881;</button>
+  </div>
+
+  <div id="hint" class="hint"></div>
+  <div id="status" class="status" hidden></div>
+
+  <aside id="panel" hidden>
+    <h2>Impostazioni</h2>
+
+    <section>
+      <h3>Layer del disegno</h3>
+      <p class="muted">Indica a cosa corrisponde ogni layer. Il 3D si aggiorna da solo.</p>
+      <div id="layers"></div>
+    </section>
+
+    <section>
+      <h3>Misure</h3>
+      <label>Unit&agrave; del disegno
+        <select id="unit">
+          <option value="auto">Automatica</option>
+          <option value="mm">Millimetri</option>
+          <option value="cm">Centimetri</option>
+          <option value="m">Metri</option>
+        </select>
+      </label>
+      <label>Altezza muri <output id="oHeight"></output>
+        <input id="height" type="range" min="2.2" max="4" step="0.05" value="2.7" />
+      </label>
+      <label>Spessore muri singoli <output id="oThin"></output>
+        <input id="thin" type="range" min="0.04" max="0.4" step="0.01" value="0.1" />
+      </label>
+      <label>Davanzale finestre <output id="oSill"></output>
+        <input id="sill" type="range" min="0.3" max="1.3" step="0.05" value="0.9" />
+      </label>
+      <label>Altezza porte <output id="oDoor"></output>
+        <input id="door" type="range" min="1.8" max="2.6" step="0.05" value="2.1" />
+      </label>
+    </section>
+
+    <section>
+      <h3>Qualit&agrave; grafica</h3>
+      <label>Livello
+        <select id="quality">
+          <option value="auto">Automatico</option>
+          <option value="high">Alta (PC)</option>
+          <option value="medium">Media</option>
+          <option value="low">Bassa (telefono lento)</option>
+        </select>
+      </label>
+      <label>Ora del giorno <output id="oSun"></output>
+        <input id="sun" type="range" min="7" max="19" step="0.25" value="15" />
+      </label>
+    </section>
+
+    <button class="btn wide" id="btnClose">Chiudi</button>
+  </aside>
+
+  <div id="joyZone"><div id="joyBase"><div id="joyKnob"></div></div></div>
+  <div id="crosshair" hidden></div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

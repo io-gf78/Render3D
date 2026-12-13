@@ -1,0 +1,16 @@
+{
+  "name": "Passeggiata 3D da DWG",
+  "short_name": "Passeggiata 3D",
+  "description": "Apre le piante DWG, le trasforma in 3D e permette di camminarci dentro.",
+  "lang": "it",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#11151b",
+  "theme_color": "#14181f",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

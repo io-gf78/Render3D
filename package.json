@@ -1,0 +1,20 @@
+{
+  "name": "walkthrough3d",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "copy-wasm": "node scripts/copy-wasm.mjs",
+    "dev": "npm run copy-wasm && vite --host",
+    "build": "npm run copy-wasm && vite build && node scripts/prune-dist.mjs",
+    "preview": "vite preview --host",
+    "test:parse": "node scripts/test-parse.mjs"
+  },
+  "dependencies": {
+    "@mlightcad/libredwg-web": "^0.9.11",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "vite": "^8.0.0"
+  }
+}
