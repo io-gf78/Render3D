@@ -103,7 +103,7 @@ export function guessRole(name) {
 
 // Lines and arcs of a block in the block's own coordinates (nested blocks flattened).
 // Arcs are sampled to short polylines so the caller does not care about mirroring.
-function collectBlock(entities, blocks, m = IDENT, depth = 0, out = { lines: [], arcs: [] }) {
+function collectBlock(entities, blocks, m = IDENT, depth = 0, out = { lines: [], arcs: [], circles: [] }) {
   for (const e of entities) {
     switch (e.type) {
       case 'LINE': {
@@ -130,9 +130,15 @@ function collectBlock(entities, blocks, m = IDENT, depth = 0, out = { lines: [],
         out.arcs.push(pts.map(([x, y]) => apply(m, x, y)));
         break;
       }
+      case 'CIRCLE': {
+        const pts = arcPoints(e.center.x, e.center.y, e.radius, 0, TWO_PI, 20).map(([x, y]) => apply(m, x, y));
+        out.arcs.push(pts);
+        out.circles.push([...apply(m, e.center.x, e.center.y), e.radius * Math.hypot(m[0], m[1])]);
+        break;
+      }
       case 'INSERT': {
         const def = blocks.get(e.name);
-        if (!def || depth > 2) break;
+        if (!def || depth > 3) break;
         const im = mul(m, mul(insertMatrix(e), [1, 0, 0, 1, -def.base[0], -def.base[1]]));
         collectBlock(def.entities, blocks, im, depth + 1, out);
         break;
@@ -157,6 +163,7 @@ export function extractPlan(db, opts = {}) {
   }
   const blockGeom = {}; // name -> { lines, arcs } in the block's own coordinates (for furniture)
   const arcs = [];      // top-level arcs (door swings): world coordinates
+  const loose = [];     // top-level loose entities {layer,t,pts|c,r,closed}: furniture drawn as plain 2D symbols
 
   const segments = []; // {layer, x1, y1, x2, y2}
   const outlines = []; // {layer, pts:[[x,y]], closed}
@@ -198,16 +205,25 @@ export function extractPlan(db, opts = {}) {
       switch (e.type) {
         case 'LINE':
           pushPoly(layer, [[e.startPoint.x, e.startPoint.y], [e.endPoint.x, e.endPoint.y]], false, m);
+          if (depth === 0) loose.push({ layer, t: 'L', pts: [[e.startPoint.x, e.startPoint.y], [e.endPoint.x, e.endPoint.y]] });
           break;
         case 'LWPOLYLINE': {
           // DXF stores "closed" as bit 1, the DWG binary format as bit 512 (LibreDWG keeps the DWG value).
           const closed = !!(e.flag & 1) || !!(e.flag & 512);
-          if (e.vertices?.length > 1) pushPoly(layer, expandBulges(e.vertices, closed), closed, m, e.vertices.some((v) => Math.abs(v.bulge || 0) > 1e-6));
+          if (e.vertices?.length > 1) {
+            const pp = expandBulges(e.vertices, closed);
+            pushPoly(layer, pp, closed, m, e.vertices.some((v) => Math.abs(v.bulge || 0) > 1e-6));
+            if (depth === 0) loose.push({ layer, t: 'P', pts: pp, closed });
+          }
           break;
         }
         case 'POLYLINE2D': {
           const closed = !!(e.flag & 1);
-          if (e.vertices?.length > 1) pushPoly(layer, expandBulges(e.vertices, closed), closed, m, e.vertices.some((v) => Math.abs(v.bulge || 0) > 1e-6));
+          if (e.vertices?.length > 1) {
+            const pp = expandBulges(e.vertices, closed);
+            pushPoly(layer, pp, closed, m, e.vertices.some((v) => Math.abs(v.bulge || 0) > 1e-6));
+            if (depth === 0) loose.push({ layer, t: 'P', pts: pp, closed });
+          }
           break;
         }
         case 'ARC': {
@@ -216,6 +232,7 @@ export function extractPlan(db, opts = {}) {
           const raw = arcPoints(e.center.x, e.center.y, e.radius, a0, a1, 32);
           const pts = flip ? raw.map(([x, y]) => [-x, y]) : raw;
           pushPoly(layer, pts, false, m, true);
+          if (depth === 0) loose.push({ layer, t: 'A', pts: raw.length > 16 ? raw.filter((_, i) => i % 2 === 0 || i === raw.length - 1).map(([x, y]) => [flip ? -x : x, y]) : pts });
           if (via == null) {
             const c = flip ? [-e.center.x, e.center.y] : [e.center.x, e.center.y];
             const p0 = raw[0], p1 = raw[raw.length - 1];
@@ -234,6 +251,7 @@ export function extractPlan(db, opts = {}) {
           const pts = arcPoints(e.center.x, e.center.y, e.radius, 0, TWO_PI, 24);
           pts.pop();
           pushPoly(layer, pts, true, m, true);
+          if (depth === 0) loose.push({ layer, t: 'C', c: [e.center.x, e.center.y], r: e.radius });
           break;
         }
         case 'INSERT': {
@@ -269,6 +287,11 @@ export function extractPlan(db, opts = {}) {
     scale = size > 1000 ? 0.001 : size > 150 ? 0.01 : 1; // mm / cm / m
   }
 
+  // very busy layers (walls, texts) are never furniture: do not keep their loose geometry
+  const perLayer = new Map();
+  for (const l of loose) perLayer.set(l.layer, (perLayer.get(l.layer) || 0) + 1);
+  const looseKept = loose.filter((l) => perLayer.get(l.layer) <= 12000);
+
   const layers = [...stats.entries()].map(([name, s]) => ({
     name, ...s, role: guessRole(name),
   }));
@@ -279,7 +302,7 @@ export function extractPlan(db, opts = {}) {
   }
   layers.sort((a, b) => b.segs - a.segs);
 
-  return { segments, outlines, inserts, arcs, blocks: blockGeom, layers, scale, unitsGuessed, bbox, sourceUnits: db.header?.INSUNITS ?? 0 };
+  return { segments, outlines, inserts, arcs, loose: looseKept, blocks: blockGeom, layers, scale, unitsGuessed, bbox, sourceUnits: db.header?.INSUNITS ?? 0 };
 }
 
 // ---- Demo plan (no DWG needed): a small flat, already in metres ----
@@ -314,7 +337,7 @@ export function samplePlan() {
   room([[4.15, 4.15], [6.85, 4.15], [6.85, 6.85], [4.15, 6.85]]);
   room([[7.15, 4.15], [9.85, 4.15], [9.85, 6.85], [7.15, 6.85]]);
   return {
-    segments, outlines, inserts, arcs: [], blocks: {},
+    segments, outlines, inserts, arcs: [], loose: [], blocks: {},
     layers: [
       { name: 'A-WALL', segs: segments.filter((s) => s.layer === 'A-WALL').length, closed: 0, inserts: 0, role: 'wall' },
       { name: 'A-GLAZ', segs: 4, closed: 0, inserts: 0, role: 'window' },

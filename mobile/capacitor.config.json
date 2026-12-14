@@ -1,0 +1,7 @@
+{
+  "appId": "app.passeggiata3d",
+  "appName": "Passeggiata 3D",
+  "webDir": "www",
+  "backgroundColor": "#11151b",
+  "server": { "androidScheme": "https" }
+}

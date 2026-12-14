@@ -10,6 +10,8 @@ import { samplePlan } from './plan.js';
 import { buildModel, DEFAULT_SETTINGS } from './builder.js';
 import { createMaterials } from './materials.js';
 import { Walker } from './walker.js';
+import { listProjects, saveProject, updateProject, loadProject, deleteProject, clearProjects, projectId } from './recents.js';
+import { initDownload } from './download.js';
 
 const $ = (id) => document.getElementById(id);
 const isTouch = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
@@ -24,7 +26,11 @@ const state = {
   mode: 'overview', // overview | pick | walk
   materials: null,
   rebuildTimer: null,
+  home: true,
+  projectId: null, // id of the opened project in the recent list (null = sample or nothing)
+  label: null,
 };
+let syncing = false; // true while sliders are set from a saved project (no rebuild per slider)
 
 // ------------------------------------------------------------------ renderer / scene
 const canvas = $('view');
@@ -123,11 +129,18 @@ function setupComposer(q) {
   }
 }
 
+// on the home screen (wide windows) the 3D scene sits to the right of the title
+function applyHomeOffset() {
+  const w = innerWidth, h = innerHeight;
+  if (state.home && w > 900) camera.setViewOffset(w, h, -w * 0.2, 0, w, h); else camera.clearViewOffset();
+  camera.updateProjectionMatrix();
+}
+
 function resize() {
   const w = innerWidth, h = innerHeight;
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
-  camera.updateProjectionMatrix();
+  applyHomeOffset();
   composer?.setSize(w, h);
   gtao?.setSize?.(w, h);
 }
@@ -223,7 +236,7 @@ function rebuild({ refit = false } = {}) {
 
 function scheduleRebuild() {
   clearTimeout(state.rebuildTimer);
-  state.rebuildTimer = setTimeout(() => rebuild(), 120);
+  state.rebuildTimer = setTimeout(() => { persistMeta(); rebuild(); }, 120);
 }
 
 function fitOverview() {
@@ -336,7 +349,7 @@ function bindSlider(id, outId, key, fmt, isSetting = true) {
   show();
   el.addEventListener('input', () => {
     show();
-    if (isSetting) { state.settings[key] = +el.value; scheduleRebuild(); }
+    if (isSetting && !syncing) { state.settings[key] = +el.value; scheduleRebuild(); }
   });
   return el;
 }
@@ -364,13 +377,17 @@ function showStatus(text, error = false) {
   s.classList.toggle('error', error);
 }
 
-function usePlan(plan, label) {
+function usePlan(plan, label, opts = {}) {
   state.plan = plan;
-  state.settings.unitOverride = 'auto';
-  $('unit').value = 'auto';
+  state.label = opts.background ? null : label;
+  if (opts.roles) for (const l of plan.layers) if (opts.roles[l.name]) l.role = opts.roles[l.name];
+  if (opts.settings) applySavedSettings(opts.settings);
+  else { state.settings.unitOverride = 'auto'; $('unit').value = 'auto'; }
   renderLayers();
   setMode('overview');
   rebuild({ refit: true });
+  setHome(!!opts.background);
+  if (opts.background) return;
   const st = state.model.stats;
   const guess = plan.unitsGuessed ? ' · unità stimate dalle dimensioni: controlla in Impostazioni' : '';
   if (!st.walls && !st.windows) {
@@ -382,23 +399,142 @@ function usePlan(plan, label) {
   }
 }
 
+const SLIDERS = [['height', 'wallHeight'], ['thin', 'thinThickness'], ['sill', 'windowSill'], ['door', 'doorHeight']];
+function applySavedSettings(saved) {
+  syncing = true;
+  Object.assign(state.settings, saved.settings ?? {});
+  for (const [id, key] of SLIDERS) {
+    const el = $(id);
+    if (state.settings[key] != null) { el.value = state.settings[key]; el.dispatchEvent(new Event('input')); }
+  }
+  if (saved.hour != null) { state.hour = saved.hour; $('sun').value = saved.hour; $('sun').dispatchEvent(new Event('input')); }
+  $('unit').value = state.settings.unitOverride ?? 'auto';
+  syncing = false;
+}
+
+function currentRoles() {
+  return Object.fromEntries(state.plan.layers.map((l) => [l.name, l.role]));
+}
+function persistMeta() {
+  if (!state.projectId || !state.plan) return;
+  updateProject(state.projectId, { roles: currentRoles(), settings: { settings: { ...state.settings }, hour: state.hour } });
+}
+
+// Small JPEG of the current view for the recent-projects card.
+function snapshot(w = 480, h = 300) {
+  try {
+    if (composer) composer.render(0); else renderer.render(scene, camera);
+    const src = renderer.domElement;
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const ctx = c.getContext('2d');
+    const k = Math.max(w / src.width, h / src.height);
+    const sw = w / k, sh = h / k;
+    ctx.drawImage(src, (src.width - sw) / 2, (src.height - sh) / 2, sw, sh, 0, 0, w, h);
+    return c.toDataURL('image/jpeg', 0.78);
+  } catch { return null; }
+}
+
+async function openBytes(bytes, name, saved = null) {
+  showStatus(saved ? 'Riapro il progetto…' : 'Lettura del disegno in corso…');
+  await new Promise((r) => setTimeout(r, 30)); // let the message paint
+  const { loadPlan } = await import('./dwgLoader.js');
+  const plan = await loadPlan(bytes, name);
+  if (!plan.segments.length) throw new Error('Il disegno non contiene linee leggibili nello spazio modello.');
+  state.projectId = projectId(name, bytes.byteLength);
+  usePlan(plan, name, saved ? { roles: saved.roles, settings: saved.settings } : {});
+  // remember it (after the first frame so the thumbnail shows the model)
+  requestAnimationFrame(() => {
+    const thumb = snapshot();
+    const st = state.model.stats;
+    saveProject({
+      id: state.projectId, name, bytes, thumb,
+      stats: { solids: st.solids, doors: st.doors, furniture: st.furniture, rooms: st.rooms },
+      roles: currentRoles(), settings: { settings: { ...state.settings }, hour: state.hour },
+    }).then(refreshRecents);
+  });
+}
+
 async function openFile(file) {
   if (!file) return;
   try {
-    showStatus('Lettura del disegno in corso…');
-    await new Promise((r) => setTimeout(r, 30)); // let the message paint
-    const { loadPlan } = await import('./dwgLoader.js');
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const plan = await loadPlan(bytes, file.name);
-    if (!plan.segments.length) throw new Error('Il disegno non contiene linee leggibili nello spazio modello.');
-    usePlan(plan, file.name);
+    await openBytes(bytes, file.name);
   } catch (err) {
     console.error(err);
     showStatus(`Errore: ${err.message ?? err}`, true);
+    setHome(state.home);
   }
 }
+
+// ------------------------------------------------------------------ home screen
+function setHome(on) {
+  state.home = on;
+  document.body.classList.toggle('is-home', on);
+  orbit.autoRotate = on;
+  orbit.autoRotateSpeed = 0.7;
+  applyHomeOffset();
+  $('btnResume').hidden = !(on && state.plan && state.label);
+  if (on) { if (state.mode === 'walk') setMode('overview'); refreshRecents(); }
+}
+
+const whenText = (t) => {
+  const d = new Date(t), now = new Date();
+  const hm = d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+  if (d.toDateString() === now.toDateString()) return `Oggi, ${hm}`;
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return `Ieri, ${hm}`;
+  return d.toLocaleDateString('it-IT', { day: 'numeric', month: 'short', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+};
+
+async function refreshRecents() {
+  const list = await listProjects();
+  const box = $('recents');
+  $('recentsBox').hidden = !list.length;
+  box.textContent = '';
+  for (const p of list) {
+    const card = document.createElement('div');
+    card.className = 'card'; card.tabIndex = 0; card.setAttribute('role', 'button');
+    const img = document.createElement('img');
+    img.className = 'thumb'; img.alt = ''; img.loading = 'lazy';
+    if (p.thumb) img.src = p.thumb;
+    const body = document.createElement('div'); body.className = 'body';
+    const name = document.createElement('div'); name.className = 'name'; name.textContent = p.name; name.title = p.name;
+    const meta = document.createElement('div'); meta.className = 'meta';
+    const st = p.stats || {};
+    meta.textContent = `${st.solids ?? 0} muri · ${st.doors ?? 0} porte · ${st.furniture ?? 0} mobili`;
+    const when = document.createElement('div'); when.className = 'when'; when.textContent = `${whenText(p.openedAt)} · ${(p.size / 1048576).toFixed(1)} MB`;
+    body.append(name, meta, when);
+    const del = document.createElement('button');
+    del.className = 'del'; del.type = 'button'; del.textContent = '×'; del.setAttribute('aria-label', `Rimuovi ${p.name} dai recenti`);
+    del.addEventListener('click', async (e) => { e.stopPropagation(); await deleteProject(p.id); refreshRecents(); });
+    card.append(img, body, del);
+    const open = async () => {
+      try {
+        const rec = await loadProject(p.id);
+        if (!rec) { await deleteProject(p.id); refreshRecents(); showStatus('Questo progetto non è più disponibile.', true); setTimeout(() => showStatus(null), 4000); return; }
+        document.body.classList.remove('is-home');
+        await openBytes(rec.bytes, p.name, rec.meta);
+      } catch (err) { console.error(err); showStatus(`Errore: ${err.message ?? err}`, true); setHome(true); }
+    };
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+    box.append(card);
+  }
+}
+
 $('file').addEventListener('change', (e) => { openFile(e.target.files[0]); e.target.value = ''; });
-$('btnSample').addEventListener('click', () => usePlan(samplePlan(), 'Appartamento di esempio'));
+const openSample = () => { state.projectId = null; usePlan(samplePlan(), 'Appartamento di esempio'); };
+$('btnSample').addEventListener('click', openSample);
+$('btnSampleHome').addEventListener('click', openSample);
+$('fileHome').addEventListener('change', (e) => { openFile(e.target.files[0]); e.target.value = ''; });
+$('btnHome').addEventListener('click', () => setHome(true));
+$('btnResume').addEventListener('click', () => { setHome(false); setMode('overview'); });
+$('btnClearRecents').addEventListener('click', async () => { await clearProjects(); refreshRecents(); });
+$('drop').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('fileHome').click(); } });
+addEventListener('dragenter', () => $('drop').classList.add('over'));
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) $('drop').classList.remove('over'); });
+addEventListener('drop', () => $('drop').classList.remove('over'));
 
 // drag & drop on desktop
 addEventListener('dragover', (e) => e.preventDefault());
@@ -421,10 +557,13 @@ updateSun();
 setMode('overview');
 $('hint').textContent = 'Apri un file DWG, oppure prova l’esempio';
 frame();
+// home screen: the sample flat turns slowly behind the title
+usePlan(samplePlan(), 'sfondo', { background: true });
+initDownload();
 
 // PWA: works offline once opened
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 
-window.__app = { state, usePlan, samplePlan, startWalking, setMode, walker, camera, renderer, orbit };
+window.__app = { state, setHome, refreshRecents, usePlan, samplePlan, startWalking, setMode, walker, camera, renderer, orbit };

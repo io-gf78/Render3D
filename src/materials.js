@@ -161,6 +161,8 @@ export function createMaterials(renderer, quality) {
 
   const alu = new THREE.MeshStandardMaterial({ color: 0x9aa0a6, roughness: 0.38, metalness: 0.85 });
   const brass = new THREE.MeshStandardMaterial({ color: 0xc9a24a, roughness: 0.3, metalness: 0.9 });
+  const ceramic = new THREE.MeshPhysicalMaterial({ color: 0xf4f4f1, roughness: 0.12, metalness: 0, clearcoat: 0.8, clearcoatRoughness: 0.1 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x1b1d20, roughness: 0.35, metalness: 0.6 });
   const fabric = new THREE.MeshStandardMaterial({ color: 0x77828f, roughness: 0.96, metalness: 0 });
   const woodDark = new THREE.MeshStandardMaterial({ color: 0x8a5e3b, roughness: 0.55, metalness: 0 });
   const metal = new THREE.MeshStandardMaterial({ color: 0xc4c8cc, roughness: 0.42, metalness: 0.7 });
@@ -169,7 +171,7 @@ export function createMaterials(renderer, quality) {
   const product = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.55, metalness: 0 });
 
   return {
-    wall, floor, ceiling, glass, frame, door, trim, alu, brass, fabric, woodDark, metal, mattress, bedding, product,
+    wall, floor, ceiling, glass, frame, door, trim, alu, brass, ceramic, dark, fabric, woodDark, metal, mattress, bedding, product,
     textures: [plaster, parquet, ceil],
   };
 }

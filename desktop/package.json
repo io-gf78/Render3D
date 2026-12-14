@@ -1,0 +1,29 @@
+{
+  "name": "passeggiata3d-desktop",
+  "version": "1.0.0",
+  "description": "Passeggiata 3D da DWG - versione per Windows",
+  "main": "main.js",
+  "author": "Passeggiata 3D",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win nsis --x64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "app.passeggiata3d",
+    "productName": "Passeggiata 3D",
+    "directories": { "output": "release", "buildResources": "build" },
+    "files": ["main.js", "app/**/*"],
+    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "build/icon.png" },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Passeggiata3D-Setup.${ext}"
+    }
+  }
+}

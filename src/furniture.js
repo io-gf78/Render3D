@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { groupLoose } from './loose.js';
 
 // Furniture comes from the drawing's blocks. A block is only 2D linework, so each one is turned into
 // simple 3D volumes: beds and shelving are recognised by name, everything else by the rectangles
@@ -7,6 +8,20 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const BED_RE = /bed|letto|lett[io]\b|cama|кроват/i;
 const SHELF_RE = /shelf|rack|scaff|gondol|espos|shelv/i;
+// name archetypes: block name -> shape (anything else is read from its linework)
+const NAME_KINDS = [
+  ['toilet', /\bwc\b|toilet|water|vaso|sanitar/i],
+  ['sink', /bidet|lavabo|lavand|sink|basin|washbasin|lavell/i],
+  ['hob', /hob|fornell|piano.?cottura|cooktop/i],
+  ['kitchen', /cucina|kitchen|cottura/i],
+  ['fridge', /frigo|fridge|refrig/i],
+  ['washer', /lavatrice|washer|lavastov|dishwash|asciug/i],
+  ['wardrobe', /armadio|wardrobe|closet|guardaroba|cabina/i],
+  ['nightstand', /comodino|nightstand|bedside|cassettiera|drawer|cabinet|credenza|mobile\b/i],
+  ['shower', /doccia|shower/i],
+  ['bath', /vasca|bath\b|bathtub|tub\b/i],
+  ['tv', /\btv\b|televis/i],
+];
 
 const PRODUCT_COLORS = ['#d62d20', '#f5c518', '#1e63c9', '#2f9e44', '#f2f2f2', '#ff8c1a', '#8e44ad', '#e84a8a', '#7a5238', '#00a5b8'];
 
@@ -26,6 +41,11 @@ function hash(str) {
 const B = (specs, x0, x1, y0, y1, z0, z1, mat, extra = {}) => {
   if (x1 - x0 < 1e-4 || y1 - y0 < 1e-4 || z1 - z0 < 1e-4) return;
   specs.push({ cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, sx: x1 - x0, sy: y1 - y0, z0, z1, rot: 0, mat, ...extra });
+};
+
+const CY = (specs, cx, cy, r, z0, z1, mat) => {
+  if (r < 0.004 || z1 - z0 < 1e-4) return;
+  specs.push({ cx, cy, sx: r * 2, sy: r * 2, z0, z1, rot: 0, mat, cyl: true });
 };
 
 // ------------------------------------------------------------------ rectangle detection
@@ -252,12 +272,106 @@ function genericTemplate(lines, arcs) {
   return { specs, cols };
 }
 
+
+// ------------------------------------------------------------------ shapes by kind (used by loose pieces and name matches)
+function kindTemplate(kind, pc) {
+  const { bb, lines, arcs, circles = [] } = pc;
+  const f = lengthFrame(bb, false);
+  const { L, W, mk } = f;
+  const hw = W / 2;
+  const specs = [];
+  const col = [{ x0: bb.x0, x1: bb.x1, y0: bb.y0, y1: bb.y1 }];
+  const cyls = (z, mat, filter) => {
+    for (const [x, y, r] of circles) if (filter(r)) CY(specs, x, y, r * 0.92, z, z + 0.012, mat);
+  };
+  switch (kind) {
+    case 'bed': return bedTemplate(lines, arcs);
+    case 'wardrobe': {
+      mk(specs, 0, L, -hw, hw, 0.02, 2.2, 'woodDark');
+      mk(specs, 0, L, -hw, hw, 0, 0.02, 'dark');
+      const bays = Math.max(1, Math.round(L / 0.55));
+      for (let i = 1; i < bays; i++) {
+        const u = (L * i) / bays;
+        mk(specs, u - 0.004, u + 0.004, -hw - 0.003, hw + 0.003, 0.05, 2.15, 'dark');
+      }
+      return { specs, cols: col };
+    }
+    case 'kitchen': {
+      mk(specs, 0.01, L - 0.01, -hw + 0.015, hw - 0.015, 0.08, 0.86, 'woodDark');
+      mk(specs, 0.01, L - 0.01, -hw + 0.03, hw - 0.03, 0, 0.08, 'dark');
+      mk(specs, 0, L, -hw, hw, 0.86, 0.9, 'alu');
+      cyls(0.9, 'dark', (r) => r <= 0.12);
+      for (const [x, y, r] of circles) if (r > 0.12) CY(specs, x, y, r * 0.9, 0.9, 0.905, 'metal');
+      return { specs, cols: col };
+    }
+    case 'hob': {
+      mk(specs, 0.01, L - 0.01, -hw + 0.01, hw - 0.01, 0, 0.9, 'woodDark');
+      mk(specs, 0, L, -hw, hw, 0.9, 0.915, 'dark');
+      cyls(0.915, 'metal', (r) => r <= 0.12);
+      return { specs, cols: col };
+    }
+    case 'nightstand': {
+      mk(specs, 0.01, L - 0.01, -hw + 0.01, hw - 0.01, 0.06, 0.48, 'woodDark');
+      mk(specs, 0, L, -hw, hw, 0.48, 0.5, 'trim');
+      mk(specs, 0.02, L - 0.02, -hw + 0.02, hw - 0.02, 0, 0.06, 'dark');
+      return { specs, cols: col };
+    }
+    case 'toilet': {
+      mk(specs, 0, L * 0.3, -hw * 0.85, hw * 0.85, 0.38, 0.8, 'ceramic');
+      mk(specs, 0.02, L, -hw, hw, 0.1, 0.42, 'ceramic');
+      mk(specs, 0.3 * L, L, -hw * 0.9, hw * 0.9, 0.42, 0.44, 'ceramic');
+      mk(specs, 0.12 * L, 0.8 * L, -hw * 0.5, hw * 0.5, 0, 0.12, 'ceramic');
+      return { specs, cols: col };
+    }
+    case 'sink': {
+      mk(specs, 0.02, L - 0.02, -hw * 0.18, hw * 0.18, 0, 0.8, 'ceramic');
+      mk(specs, 0, L, -hw, hw, 0.8, 0.9, 'ceramic');
+      CY(specs, bb.x0 + (bb.x1 - bb.x0) / 2, bb.y0 + (bb.y1 - bb.y0) / 2, Math.min(L, W) * 0.3, 0.9, 0.905, 'metal');
+      return { specs, cols: col };
+    }
+    case 'fridge': {
+      mk(specs, 0, L, -hw, hw, 0.02, 1.85, 'alu');
+      mk(specs, 0, L, -hw, hw, 1.2, 1.205, 'dark');
+      return { specs, cols: col };
+    }
+    case 'washer': {
+      mk(specs, 0, L, -hw, hw, 0.02, 0.85, 'ceramic');
+      CY(specs, bb.x0 + (bb.x1 - bb.x0) / 2, bb.y0 + (bb.y1 - bb.y0) / 2, Math.min(L, W) * 0.3, 0.85, 0.86, 'dark');
+      return { specs, cols: col };
+    }
+    case 'shower': {
+      mk(specs, 0, L, -hw, hw, 0, 0.07, 'ceramic');
+      return { specs, cols: [] };
+    }
+    case 'bath': {
+      mk(specs, 0, L, -hw, hw, 0, 0.55, 'ceramic');
+      mk(specs, 0.06, L - 0.06, -hw + 0.06, hw - 0.06, 0.5, 0.56, 'dark');
+      return { specs, cols: col };
+    }
+    case 'tv': {
+      mk(specs, 0, L, -hw * 0.15, hw * 0.15, 0.6, 1.1, 'dark');
+      return { specs, cols: [] };
+    }
+    case 'radiator': {
+      mk(specs, 0, L, -hw, hw, 0.1, 0.75, 'metal');
+      return { specs, cols: [] };
+    }
+    default: return genericTemplate(lines, arcs);
+  }
+}
+
 export function makeTemplate(name, blk, sx, sy, seed) {
   const lines = blk.lines.map(([x1, y1, x2, y2]) => [x1 * sx, y1 * sy, x2 * sx, y2 * sy]);
   const arcs = blk.arcs.map((poly) => poly.map(([x, y]) => [x * sx, y * sy]));
   if (!lines.length) return null;
   if (BED_RE.test(name)) return bedTemplate(lines, arcs);
   if (SHELF_RE.test(name)) return shelfTemplate(lines, seed);
+  const hit = NAME_KINDS.find(([, re]) => re.test(name));
+  const bb = bboxOf(lines);
+  if (hit && Math.max(bb.x1 - bb.x0, bb.y1 - bb.y0) < 4.5) {
+    const circles = (blk.circles || []).map(([x, y, r]) => [x * sx, y * sy, r * Math.min(sx, sy)]);
+    return kindTemplate(hit[0], { bb, lines, arcs, circles });
+  }
   return genericTemplate(lines, arcs);
 }
 
@@ -270,32 +384,9 @@ export function buildFurniture(plan, roleOf, k, cx, cy, M) {
   let count = 0;
   const push = (key, g) => { if (!parts.has(key)) parts.set(key, []); parts.get(key).push(g); };
 
-  plan.inserts.forEach((ins, idx) => {
-    if (roleOf.get(ins.layer) !== 'furniture') return;
-    const blk = plan.blocks?.[ins.name];
-    if (!blk) return;
-    const im = ins.m;
-    const h1 = Math.hypot(im[0], im[1]), h2 = Math.hypot(im[2], im[3]);
-    if (h1 < 1e-12 || h2 < 1e-12) return;
-    const sx = h1 * k, sy = h2 * k;
-    const key = `${ins.name}|${sx.toPrecision(5)}|${sy.toPrecision(5)}`;
-    if (!cache.has(key)) cache.set(key, makeTemplate(ins.name, blk, sx, sy, hash(key)));
-    const tpl = cache.get(key);
-    if (!tpl) return;
-
-    const u1 = [im[0] / h1, im[1] / h1], u2 = [im[2] / h2, im[3] / h2];
-    const T = [im[4] * k - cx, im[5] * k - cy];
-    const M4 = new THREE.Matrix4().set(
-      u1[0], 0, -u2[0], T[0],
-      0, 1, 0, 0,
-      -u1[1], 0, u2[1], -T[1],
-      0, 0, 0, 1,
-    );
-    const flip = M4.determinant() < 0;
-    const toPlan = (x, y) => [u1[0] * x + u2[0] * y + T[0], u1[1] * x + u2[1] * y + T[1]];
-
+  const place = (tpl, M4, flip, toPlan) => {
     for (const s of tpl.specs) {
-      const g = new THREE.BoxGeometry(s.sx, s.z1 - s.z0, s.sy);
+      const g = s.cyl ? new THREE.CylinderGeometry(s.sx / 2, s.sx / 2, s.z1 - s.z0, 18) : new THREE.BoxGeometry(s.sx, s.z1 - s.z0, s.sy);
       if (s.rot) g.rotateY(s.rot);
       g.translate(s.cx, (s.z0 + s.z1) / 2, -s.cy);
       g.applyMatrix4(M4);
@@ -321,8 +412,69 @@ export function buildFurniture(plan, roleOf, k, cx, cy, M) {
       const pa = toPlan(a[0], a[1]), pb = toPlan(b[0], b[1]);
       colliders.push({ x1: pa[0], y1: pa[1], x2: pb[0], y2: pb[1], r });
     }
+  };
+
+  plan.inserts.forEach((ins, idx) => {
+    if (roleOf.get(ins.layer) !== 'furniture') return;
+    const blk = plan.blocks?.[ins.name];
+    if (!blk) return;
+    const im = ins.m;
+    const h1 = Math.hypot(im[0], im[1]), h2 = Math.hypot(im[2], im[3]);
+    if (h1 < 1e-12 || h2 < 1e-12) return;
+    const sx = h1 * k, sy = h2 * k;
+    const key = `${ins.name}|${sx.toPrecision(5)}|${sy.toPrecision(5)}`;
+    if (!cache.has(key)) cache.set(key, makeTemplate(ins.name, blk, sx, sy, hash(key)));
+    const tpl = cache.get(key);
+    if (!tpl) return;
+
+    const u1 = [im[0] / h1, im[1] / h1], u2 = [im[2] / h2, im[3] / h2];
+    const T = [im[4] * k - cx, im[5] * k - cy];
+    const M4 = new THREE.Matrix4().set(
+      u1[0], 0, -u2[0], T[0],
+      0, 1, 0, 0,
+      -u1[1], 0, u2[1], -T[1],
+      0, 0, 0, 1,
+    );
+    const flip = M4.determinant() < 0;
+    const toPlan = (x, y) => [u1[0] * x + u2[0] * y + T[0], u1[1] * x + u2[1] * y + T[1]];
+
+    place(tpl, M4, flip, toPlan);
     count++;
   });
+
+  // furniture drawn as loose 2D symbols (no blocks) on furniture layers
+  const looseEnts = [];
+  for (const l of plan.loose ?? []) {
+    if (roleOf.get(l.layer) !== 'furniture') continue;
+    if (l.t === 'C') looseEnts.push({ t: 'C', c: [l.c[0] * k, l.c[1] * k], r: l.r * k });
+    else looseEnts.push({ t: l.t, closed: l.closed, pts: l.pts.map(([x, y]) => [x * k, y * k]) });
+  }
+  if (looseEnts.length) {
+    // plan (x, y) -> three (x - cx, -(y - cy)); local z = -y so only a shift is needed
+    const M4 = new THREE.Matrix4().set(1, 0, 0, -cx, 0, 1, 0, 0, 0, 0, 1, cy, 0, 0, 0, 1);
+    const toPlan = (x, y) => [x, y];
+    for (const pc of groupLoose(looseEnts)) {
+      if (pc.needRect) {
+        const rects = detectRects(pc.lines);
+        const cand = (rects || []).filter((r) => Math.min(r.w, r.d) >= 1.0 && Math.min(r.w, r.d) <= 2.3 && Math.max(r.w, r.d) >= 1.8 && Math.max(r.w, r.d) <= 2.4).sort((a, b) => b.area - a.area)[0];
+        if (!cand) continue;
+        pc.bb = { x0: cand.x0, x1: cand.x1, y0: cand.y0, y1: cand.y1 };
+        const ins = (x, y) => x >= cand.x0 - 0.03 && x <= cand.x1 + 0.03 && y >= cand.y0 - 0.03 && y <= cand.y1 + 0.03;
+        pc.lines = pc.lines.filter((q) => ins(q[0], q[1]) && ins(q[2], q[3]));
+        pc.arcs = pc.arcs.filter((q) => q.every(([x, y]) => ins(x, y)));
+      }
+      const w = pc.bb.x1 - pc.bb.x0, d = pc.bb.y1 - pc.bb.y0;
+      let kind = pc.kind;
+      if (kind === 'generic') {
+        if (Math.min(w, d) > 2.2 || Math.max(w, d) > 3.2) continue;
+        if (Math.min(w, d) < 0.25) kind = 'radiator';
+      }
+      const tpl = kindTemplate(kind, pc);
+      if (!tpl) continue;
+      place(tpl, M4, false, toPlan);
+      count++;
+    }
+  }
 
   for (const [key, geos] of parts) {
     const mat = M[key];
