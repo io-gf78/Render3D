@@ -1,0 +1,92 @@
+name: Crea le app Windows e Android
+
+# Compila l'installer per Windows (.exe) e il file per Android (.apk) e li pubblica nella sezione
+# "Releases" del repository. Il pulsante "Scarica l'app" del sito punta sempre all'ultima versione.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Compila il sito
+        run: |
+          npm ci
+          npm run build
+      - name: Prepara il progetto Android
+        working-directory: mobile
+        run: |
+          npm install
+          rm -rf www && cp -r ../dist www
+          npx cap add android
+          npx cap sync android
+      - name: Compila l'APK
+        working-directory: mobile/android
+        run: ./gradlew assembleDebug --no-daemon
+      - name: Rinomina il file
+        run: cp mobile/android/app/build/outputs/apk/debug/app-debug.apk Passeggiata3D.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: Passeggiata3D.apk
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Compila il sito
+        run: |
+          npm ci
+          npm run build
+      - name: Prepara l'app per Windows
+        working-directory: desktop
+        shell: bash
+        run: |
+          npm install
+          rm -rf app && cp -r ../dist app
+          npx electron-builder --win nsis --x64 --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: desktop/release/Passeggiata3D-Setup.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: pacchetti
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: Versione 1.${{ github.run_number }}
+          make_latest: true
+          files: |
+            pacchetti/Passeggiata3D.apk
+            pacchetti/Passeggiata3D-Setup.exe
