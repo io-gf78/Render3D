@@ -7,8 +7,12 @@ export class Walker {
     this.dom = dom;
     this.ui = ui; // { joyZone, joyBase, joyKnob }
     this.enabled = false;
-    this.eye = 1.65;
-    this.radius = 0.25;
+    this.height = 1.7;       // person height in metres (settable)
+    this.view = 'first';     // 'first' | 'third'
+    this.ceilY = 2.7;
+    this.camD = 0;           // distance of the third-person camera from the head
+    this.vel = new THREE.Vector2(0, 0);
+    this.speedNow = 0;
     this.colliders = [];
     this.pos = new THREE.Vector2(0, 0); // x, z (three-space)
     this.yaw = 0;
@@ -76,6 +80,10 @@ export class Walker {
     };
     this._onContextMenu = (e) => e.preventDefault();
   }
+
+  get eye() { return this.height * 0.94; }
+  get radius() { return 0.15 * this.height; }
+  set radius(_) { /* derived from the height */ }
 
   _look(dx, dy, k) {
     this.yaw -= dx * k;
@@ -169,23 +177,54 @@ export class Walker {
     if (k.has('ArrowRight')) this.yaw -= 1.8 * dt;
     f += -this.joy.y; s += this.joy.x;
     const mag = Math.min(1, Math.hypot(f, s));
-    let speed = 1.5;
-    if (k.has('ShiftLeft') || k.has('ShiftRight') || mag > 0.95 && this.joyTouch) speed = 3.2;
+    const sc = this.height / 1.7;
+    let speed = 1.5 * sc;
+    if (k.has('ShiftLeft') || k.has('ShiftRight') || mag > 0.95 && this.joyTouch) speed = 3.2 * sc;
     if (mag > 0) {
       const nf = f / (Math.hypot(f, s) || 1), ns = s / (Math.hypot(f, s) || 1);
       const sin = Math.sin(this.yaw), cos = Math.cos(this.yaw);
       // forward = (-sin, -cos), right = (cos, -sin)
       const vx = -sin * nf + cos * ns, vz = -cos * nf - sin * ns;
+      const px = this.pos.x, pz = this.pos.y;
       this.pos.x += vx * speed * mag * dt;
       this.pos.y += vz * speed * mag * dt;
       this._collide();
-      this.bob += dt * speed * 3.2 * mag;
-    }
+      this.vel.set(vx, vz);
+      this.speedNow = Math.hypot(this.pos.x - px, this.pos.y - pz) / Math.max(dt, 1e-4);
+      this.bob += dt * (speed / sc) * 3.2 * mag;
+    } else this.speedNow = 0;
     this._apply(mag);
   }
 
+  _blocked(x, z, margin) {
+    for (const c of this.colliders) {
+      const dx = c.x2 - c.x1, dz = c.z2 - c.z1;
+      const l2 = dx * dx + dz * dz;
+      let t = l2 > 0 ? ((x - c.x1) * dx + (z - c.z1) * dz) / l2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      if (Math.hypot(x - (c.x1 + dx * t), z - (c.z1 + dz * t)) < c.r + margin) return true;
+    }
+    return false;
+  }
+
   _apply(mag) {
-    const bobY = Math.sin(this.bob) * 0.012 * Math.min(1, mag * 2);
+    if (this.view === 'third') {
+      // camera behind and slightly above the head, pulled in when a wall is in the way
+      const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+      const dx = -Math.sin(this.yaw) * cp, dy = sp, dz = -Math.cos(this.yaw) * cp;
+      const tx = this.pos.x, tz = this.pos.y, ty = this.height * 0.9;
+      let D = this.height * 1.6;
+      for (; D > 0.25; D -= 0.1) {
+        const py = ty - dy * D;
+        if (py > 0.2 && py < this.ceilY - 0.1 && !this._blocked(tx - dx * D, tz - dz * D, 0.12)) break;
+      }
+      this.camD = D;
+      this.camera.position.set(tx - dx * D, Math.min(this.ceilY - 0.1, Math.max(0.2, ty - dy * D)), tz - dz * D);
+      this.camera.rotation.set(this.pitch, this.yaw, 0);
+      return;
+    }
+    this.camD = 0;
+    const bobY = Math.sin(this.bob) * 0.012 * this.height / 1.7 * Math.min(1, mag * 2);
     this.camera.position.set(this.pos.x, this.eye + bobY, this.pos.y);
     this.camera.rotation.set(this.pitch, this.yaw, 0);
   }

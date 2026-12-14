@@ -20,6 +20,7 @@
     <input id="file" type="file" accept=".dwg,.dxf" hidden />
     <button class="btn" id="btnSample">Esempio</button>
     <button class="btn" id="btnMode" disabled>Cammina</button>
+    <button class="btn" id="btnView" hidden>3ª persona</button>
     <button class="btn icon" id="btnPanel" aria-label="Impostazioni">&#9881;</button>
   </div>
 
@@ -121,6 +122,22 @@
       </label>
       <label>Altezza porte <output id="oDoor"></output>
         <input id="door" type="range" min="1.8" max="2.6" step="0.05" value="2.1" />
+      </label>
+    </section>
+
+    <section>
+      <h3>Personaggio</h3>
+      <label>Vista
+        <select id="view">
+          <option value="first">Prima persona</option>
+          <option value="third">Terza persona</option>
+        </select>
+      </label>
+      <label>Altezza della persona <output id="oPerson"></output>
+        <input id="person" type="range" min="1.2" max="2.1" step="0.01" value="1.7" />
+      </label>
+      <label>Campo visivo <output id="oFov"></output>
+        <input id="fov" type="range" min="55" max="105" step="1" value="78" />
       </label>
     </section>
 

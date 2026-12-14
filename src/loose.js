@@ -103,7 +103,9 @@ export function groupLoose(ents, opts = {}) {
     const small = circles.filter((c) => c[2] <= 0.12).length;
     let kind = 'generic';
     let bb = p.bb, L = lines, A = arcs, C = circles;
-    if (arcs.length >= 2 && a >= 0.8 && b >= 1.8 && b <= 3.4) {
+    // a bed has a big blanket arc; sinks, hobs and kitchen strips only have tiny ones
+    const arcExt = Math.max(0, ...arcs.map((q) => { const t = bboxOfPts(q); return Math.max(t.x1 - t.x0, t.y1 - t.y0); }));
+    if (arcs.length >= 2 && arcExt >= 0.55 && circles.length <= 6 && a >= 0.8 && b >= 1.8 && b <= 3.4) {
       // a bed, possibly clustered with its bedside tables: use the best matching closed outline
       let best = null;
       for (const e of p.ents) {

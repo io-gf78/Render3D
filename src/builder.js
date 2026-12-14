@@ -191,8 +191,10 @@ export function buildModel(plan, materials, userSettings = {}) {
   const cy = ((plan.bbox.minY + plan.bbox.maxY) / 2) * k;
   const H = S.wallHeight;
 
-  const roleOf = new Map(plan.layers.map((l) => [l.name, l.role]));
-  const roleSet = new Set(plan.layers.map((l) => l.role));
+  // a layer switched off in the panel counts as ignored
+  const effRole = (l) => (l.visible === false ? 'ignore' : l.role);
+  const roleOf = new Map(plan.layers.map((l) => [l.name, effRole(l)]));
+  const roleSet = new Set(plan.layers.map(effRole));
   const conv = (s) => {
     const x1 = s.x1 * k - cx, y1 = s.y1 * k - cy, x2 = s.x2 * k - cx, y2 = s.y2 * k - cy;
     const len = Math.hypot(x2 - x1, y2 - y1);
@@ -231,7 +233,8 @@ export function buildModel(plan, materials, userSettings = {}) {
         cx: a.cx * k - cx, cy: a.cy * k - cy, r: a.r * k, ccw: a.ccw, sweep: a.sweep,
         p0: [a.p0[0] * k - cx, a.p0[1] * k - cy], p1: [a.p1[0] * k - cx, a.p1[1] * k - cy],
       }));
-    swingDoors.push(...detectSwingDoors(arcsM, wallAxes));
+    const leaves = [...openings, ...doors].map((l) => ({ x1: l.x1, y1: l.y1, x2: l.x2, y2: l.y2 }));
+    swingDoors.push(...detectSwingDoors(arcsM, wallAxes, leaves));
   }
   if (openings.length) {
     const wallEnds = [];

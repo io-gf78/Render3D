@@ -134,3 +134,8 @@ body.is-home #home { display: block; }
 .dl-tag[hidden] { display: none; }
 .dl-note { color: var(--muted); font-size: 12.5px; line-height: 1.5; margin: 14px 0 0; }
 .dl-note:empty { display: none; }
+
+/* layer rows with visibility switch */
+.layer-row .eye { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.layer-row .eye input { width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
+.layer-row.off .name, .layer-row.off .meta { opacity: .45; text-decoration: line-through; }

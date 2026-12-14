@@ -10,6 +10,7 @@ import { samplePlan } from './plan.js';
 import { buildModel, DEFAULT_SETTINGS } from './builder.js';
 import { createMaterials } from './materials.js';
 import { Walker } from './walker.js';
+import { createAvatar } from './avatar.js';
 import { listProjects, saveProject, updateProject, loadProject, deleteProject, clearProjects, projectId } from './recents.js';
 import { initDownload } from './download.js';
 
@@ -21,6 +22,10 @@ const state = {
   model: null,
   settings: { ...DEFAULT_SETTINGS },
   quality: 'auto',
+  autoCap: 'high', // automatic quality never goes above this (lowered when the device is too slow)
+  view: 'first',   // first | third person while walking
+  person: 1.7,     // person height in metres
+  fov: 78,
   effectiveQuality: 'medium',
   hour: 15,
   mode: 'overview', // overview | pick | walk
@@ -39,6 +44,7 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.8;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false; // the sun does not move while walking: draw the shadow map only when something changes
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(60, 1, 0.05, 500);
@@ -82,24 +88,32 @@ orbit.maxPolarAngle = Math.PI / 2 - 0.02;
 const walker = new Walker(camera, canvas, {
   joyZone: $('joyZone'), joyBase: $('joyBase'), joyKnob: $('joyKnob'),
 });
+const avatar = createAvatar();
+scene.add(avatar.root);
 
 let composer = null;
 let gtao = null;
+let basePR = 1;
+// automatic resolution: lowers the render resolution when frames take too long, raises it back when there is room
+const perf = { enabled: !/noperf/.test(location.search), ratio: 1, acc: 0, n: 0, slow: 0 };
 
 // ------------------------------------------------------------------ quality
 function resolveQuality() {
   if (state.quality !== 'auto') return state.quality;
+  const order = ['low', 'medium', 'high'];
   const mem = navigator.deviceMemory ?? 8;
-  if (mem <= 2) return 'low';
-  if (isTouch || Math.min(innerWidth, innerHeight) < 700) return 'medium';
-  return 'high';
+  let q = 'high';
+  if (mem <= 2) q = 'low';
+  else if (isTouch || Math.min(innerWidth, innerHeight) < 700) q = 'medium';
+  return order[Math.min(order.indexOf(q), order.indexOf(state.autoCap))];
 }
 
 function applyQuality() {
   const q = resolveQuality();
   state.effectiveQuality = q;
   const dpr = devicePixelRatio || 1;
-  renderer.setPixelRatio(q === 'high' ? Math.min(dpr, 2) : q === 'medium' ? Math.min(dpr, 1.5) : 1);
+  basePR = q === 'high' ? Math.min(dpr, 2) : q === 'medium' ? Math.min(dpr, 1.5) : 1;
+  renderer.setPixelRatio(basePR * perf.ratio);
   const mapSize = q === 'high' ? 4096 : q === 'medium' ? 2048 : 1024;
   if (sun.shadow.mapSize.x !== mapSize) {
     sun.shadow.mapSize.set(mapSize, mapSize);
@@ -109,6 +123,8 @@ function applyQuality() {
   renderer.shadowMap.type = q === 'low' ? THREE.BasicShadowMap : THREE.PCFShadowMap;
   setupComposer(q);
   resize();
+  renderer.shadowMap.needsUpdate = true;
+  if (state.model) setupLights();
 }
 
 function setupComposer(q) {
@@ -141,6 +157,7 @@ function resize() {
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   applyHomeOffset();
+  composer?.setPixelRatio?.(renderer.getPixelRatio());
   composer?.setSize(w, h);
   gtao?.setSize?.(w, h);
 }
@@ -167,6 +184,7 @@ function updateSun() {
   const sky = new THREE.Color(0xf0a878).lerp(new THREE.Color(0x9cc7ef), low);
   scene.background = sky;
   hemi.color.copy(sky).lerp(new THREE.Color(0xffffff), 0.5);
+  renderer.shadowMap.needsUpdate = true;
 }
 
 // ------------------------------------------------------------------ model
@@ -191,6 +209,51 @@ function disposeMaterials() {
   state.materials = null;
 }
 
+// Interior lights: only a few real lights exist at any time (each one costs on every pixel); they move to the
+// light spots nearest to the viewer, so the rooms around you are lit and the cost stays constant.
+let lightSpots = [];
+function collectLightSpots(model) {
+  const spots = [];
+  for (const r of model.rooms) {
+    const nx = Math.max(1, Math.round(r.w / 8)), nz = Math.max(1, Math.round(r.d / 8));
+    for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) {
+      spots.push(new THREE.Vector3(r.minX + ((i + 0.5) * r.w) / nx, model.wallHeight - 0.35, -(r.minY + ((j + 0.5) * r.d) / nz)));
+    }
+  }
+  return spots;
+}
+function setupLights() {
+  roomLights.clear();
+  const n = state.effectiveQuality === 'high' ? 4 : state.effectiveQuality === 'medium' ? 3 : 2;
+  for (let i = 0; i < Math.min(n, lightSpots.length); i++) {
+    const l = new THREE.PointLight(0xfff0d8, 11, 16, 2);
+    l.position.copy(lightSpots[i]);
+    l.userData.spot = lightSpots[i];
+    roomLights.add(l);
+  }
+  lightTimer = 1; // reassign on the next frame
+}
+let lightTimer = 0;
+function updateLights(dt, focus, snap = false) {
+  if (!roomLights.children.length) return;
+  lightTimer -= dt;
+  if (lightTimer <= 0) {
+    lightTimer = 0.25;
+    const taken = new Set();
+    const lights = roomLights.children;
+    // nearest free spot for each light, nearest spots first
+    const order = lightSpots.map((p, i) => ({ i, d: Math.hypot(p.x - focus.x, p.z - focus.z) })).sort((a, b) => a.d - b.d).slice(0, lights.length);
+    const spots = order.map((o) => lightSpots[o.i]);
+    // keep lights that already sit on a wanted spot, give the others to the remaining ones
+    const free = lights.filter((l) => !spots.includes(l.userData.spot));
+    const wanted = spots.filter((p) => !lights.some((l) => l.userData.spot === p));
+    free.forEach((l, i) => { l.userData.spot = wanted[i] ?? l.userData.spot; });
+    void taken;
+  }
+  const k = snap ? 1 : Math.min(1, dt * 5);
+  for (const l of roomLights.children) l.position.lerp(l.userData.spot, k);
+}
+
 function rebuild({ refit = false } = {}) {
   if (!state.plan) return;
   if (!state.materials) {
@@ -206,26 +269,10 @@ function rebuild({ refit = false } = {}) {
   scene.add(model.group);
   walker.setColliders(model.colliders);
 
-  // interior lights, one per room (not on low quality)
-  roomLights.clear();
-  if (state.effectiveQuality !== 'low') {
-    const rooms = model.rooms.slice().sort((a, b) => b.w * b.d - a.w * a.d).slice(0, 6);
-    const maxLights = state.effectiveQuality === 'high' ? 24 : 10;
-    let used = 0;
-    for (const r of rooms) {
-      // big halls get a grid of lights (about one every 8 m), small rooms a single one
-      const nx = Math.max(1, Math.round(r.w / 8)), nz = Math.max(1, Math.round(r.d / 8));
-      for (let i = 0; i < nx && used < maxLights; i++) {
-        for (let j = 0; j < nz && used < maxLights; j++) {
-          const l = new THREE.PointLight(0xfff0d8, 9, 14, 2);
-          l.position.set(r.minX + ((i + 0.5) * r.w) / nx, model.wallHeight - 0.35, -(r.minY + ((j + 0.5) * r.d) / nz));
-          roomLights.add(l);
-          used++;
-        }
-      }
-    }
-  }
+  lightSpots = collectLightSpots(model);
+  setupLights();
   updateSun();
+  renderer.shadowMap.needsUpdate = true;
   $('btnMode').disabled = false;
   if (refit) fitOverview();
   if (state.mode === 'walk') {
@@ -263,12 +310,15 @@ function setMode(mode) {
     ground.visible = true;
     $('hint').textContent = isTouch
       ? 'Joystick a sinistra per muoverti · trascina a destra per guardare'
-      : 'Clicca per guardare col mouse · W A S D per muoverti · Maiusc per correre · M per la vista dall’alto';
-    camera.fov = 72; camera.near = 0.05; camera.updateProjectionMatrix();
+      : 'Clicca per guardare col mouse · W A S D per muoverti · Maiusc per correre · V cambia vista · M per la vista dall’alto';
+    camera.fov = state.fov; camera.near = state.view === 'third' ? 0.1 : 0.05; camera.updateProjectionMatrix();
+    $('btnView').hidden = false;
   } else {
     btn.textContent = 'Cammina';
-    camera.fov = 60; camera.updateProjectionMatrix();
+    camera.fov = 60; camera.near = 0.1; camera.updateProjectionMatrix();
     walker.disable();
+    $('btnView').hidden = true;
+    avatar.root.visible = false;
     $('hint').textContent = mode === 'pick'
       ? 'Tocca un punto della pianta per entrare e iniziare a camminare'
       : 'Trascina per ruotare · rotella o pizzico per zoomare · poi premi “Cammina”';
@@ -278,6 +328,8 @@ function setMode(mode) {
 function startWalking(x, z) {
   setMode('walk');
   const yaw = Math.atan2(-(orbit.target.x - x), -(orbit.target.z - z));
+  walker.height = state.person; walker.view = state.view; walker.ceilY = state.model?.wallHeight ?? 2.7;
+  avatar.setHeading(Number.isFinite(yaw) ? yaw : 0);
   walker.enable(x, z, Number.isFinite(yaw) ? yaw : 0);
   marker.visible = false;
 }
@@ -298,6 +350,7 @@ $('btnMode').addEventListener('click', () => {
 
 addEventListener('keydown', (e) => {
   if (e.code === 'KeyM' && state.model) setMode('overview');
+  if (e.code === 'KeyV' && state.mode === 'walk' && !(e.target instanceof HTMLInputElement)) setView(state.view === 'third' ? 'first' : 'third');
 });
 
 // tap on the floor while in "pick" mode
@@ -323,14 +376,21 @@ function renderLayers() {
   box.textContent = '';
   for (const layer of state.plan.layers) {
     const row = document.createElement('div');
-    row.className = 'layer-row';
-    const left = document.createElement('div');
+    row.className = 'layer-row' + (layer.visible === false ? ' off' : '');
+    const left = document.createElement('label');
+    left.className = 'eye';
+    const vis = document.createElement('input');
+    vis.type = 'checkbox'; vis.checked = layer.visible !== false; vis.title = 'Mostra / nascondi il layer';
+    vis.addEventListener('change', () => { layer.visible = vis.checked; row.classList.toggle('off', !vis.checked); scheduleRebuild(); });
+    const txt = document.createElement('div');
+    txt.style.minWidth = '0';
     const name = document.createElement('div');
     name.className = 'name'; name.textContent = layer.name; name.title = layer.name;
     const meta = document.createElement('div');
     meta.className = 'meta';
     meta.textContent = `${layer.segs} linee${layer.closed ? ` · ${layer.closed} chiuse` : ''}`;
-    left.append(name, meta);
+    txt.append(name, meta);
+    left.append(vis, txt);
     const sel = document.createElement('select');
     for (const [v, label] of Object.entries(ROLE_LABELS)) {
       const o = document.createElement('option');
@@ -367,6 +427,25 @@ $('quality').addEventListener('change', (e) => {
   disposeMaterials();
   rebuild();
 });
+bindSlider('person', 'oPerson', 'person', (v) => `${v.toFixed(2)} m`, false)
+  .addEventListener('input', (e) => { state.person = +e.target.value; walker.height = state.person; if (state.mode === 'walk') walker.update(0); persistMeta(); });
+bindSlider('fov', 'oFov', 'fov', (v) => `${Math.round(v)}°`, false)
+  .addEventListener('input', (e) => { state.fov = +e.target.value; if (state.mode === 'walk') { camera.fov = state.fov; camera.updateProjectionMatrix(); } persistMeta(); });
+function setView(v) {
+  state.view = v;
+  walker.view = v;
+  $('view').value = v;
+  $('btnView').textContent = v === 'third' ? '1ª persona' : '3ª persona';
+  if (state.mode === 'walk') {
+    if (v === 'third') avatar.setHeading(walker.yaw);
+    walker.update(0);
+    camera.near = v === 'third' ? 0.1 : 0.05; camera.updateProjectionMatrix();
+  }
+  persistMeta();
+}
+$('view').addEventListener('change', (e) => setView(e.target.value));
+$('btnView').addEventListener('click', () => setView(state.view === 'third' ? 'first' : 'third'));
+
 $('btnPanel').addEventListener('click', () => { $('panel').hidden = !$('panel').hidden; });
 $('btnClose').addEventListener('click', () => { $('panel').hidden = true; });
 
@@ -381,6 +460,7 @@ function usePlan(plan, label, opts = {}) {
   state.plan = plan;
   state.label = opts.background ? null : label;
   if (opts.roles) for (const l of plan.layers) if (opts.roles[l.name]) l.role = opts.roles[l.name];
+  for (const l of plan.layers) l.visible = !(opts.settings?.hidden ?? []).includes(l.name);
   if (opts.settings) applySavedSettings(opts.settings);
   else { state.settings.unitOverride = 'auto'; $('unit').value = 'auto'; }
   renderLayers();
@@ -409,15 +489,24 @@ function applySavedSettings(saved) {
   }
   if (saved.hour != null) { state.hour = saved.hour; $('sun').value = saved.hour; $('sun').dispatchEvent(new Event('input')); }
   $('unit').value = state.settings.unitOverride ?? 'auto';
+  if (saved.person) { $('person').value = saved.person; $('person').dispatchEvent(new Event('input')); }
+  if (saved.fov) { $('fov').value = saved.fov; $('fov').dispatchEvent(new Event('input')); }
+  if (saved.view) { $('view').value = saved.view; setView(saved.view); }
   syncing = false;
 }
 
+function hiddenLayers() {
+  return state.plan.layers.filter((l) => l.visible === false).map((l) => l.name);
+}
+function savedSettings() {
+  return { settings: { ...state.settings }, hour: state.hour, hidden: hiddenLayers(), person: state.person, view: state.view, fov: state.fov };
+}
 function currentRoles() {
   return Object.fromEntries(state.plan.layers.map((l) => [l.name, l.role]));
 }
 function persistMeta() {
   if (!state.projectId || !state.plan) return;
-  updateProject(state.projectId, { roles: currentRoles(), settings: { settings: { ...state.settings }, hour: state.hour } });
+  updateProject(state.projectId, { roles: currentRoles(), settings: savedSettings() });
 }
 
 // Small JPEG of the current view for the recent-projects card.
@@ -450,7 +539,7 @@ async function openBytes(bytes, name, saved = null) {
     saveProject({
       id: state.projectId, name, bytes, thumb,
       stats: { solids: st.solids, doors: st.doors, furniture: st.furniture, rooms: st.rooms },
-      roles: currentRoles(), settings: { settings: { ...state.settings }, hour: state.hour },
+      roles: currentRoles(), settings: savedSettings(),
     }).then(refreshRecents);
   });
 }
@@ -540,6 +629,29 @@ addEventListener('drop', () => $('drop').classList.remove('over'));
 addEventListener('dragover', (e) => e.preventDefault());
 addEventListener('drop', (e) => { e.preventDefault(); openFile(e.dataTransfer?.files?.[0]); });
 
+// ------------------------------------------------------------------ automatic resolution
+function perfTick(dt) {
+  if (!perf.enabled || state.home || document.hidden) { perf.acc = 0; perf.n = 0; return; }
+  if (dt > 0.25) return; // tab was in the background
+  perf.acc += dt; perf.n++;
+  if (perf.n < 45) return;
+  const avg = perf.acc / perf.n;
+  perf.acc = 0; perf.n = 0;
+  let changed = false;
+  if (avg > 0.024 && perf.ratio > 0.5) { perf.ratio = Math.max(0.5, perf.ratio * 0.82); changed = true; perf.slow = 0; }
+  else if (avg < 0.0185 && perf.ratio < 1) { perf.ratio = Math.min(1, perf.ratio * 1.12); changed = true; }
+  // still slow at the lowest resolution: take away the heavy effects (automatic level only)
+  if (avg > 0.03 && perf.ratio <= 0.55 && state.quality === 'auto' && state.autoCap !== 'low') {
+    if (++perf.slow >= 2) {
+      state.autoCap = resolveQuality() === 'high' ? 'medium' : 'low';
+      perf.slow = 0; perf.ratio = 0.8;
+      applyQuality();
+      return;
+    }
+  }
+  if (changed) { renderer.setPixelRatio(basePR * perf.ratio); resize(); }
+}
+
 // ------------------------------------------------------------------ loop
 const timer = new THREE.Timer();
 function frame() {
@@ -547,7 +659,11 @@ function frame() {
   const dt = timer.getDelta();
   if (state.mode === 'walk') walker.update(dt);
   else orbit.update();
-  state.model?.update?.(dt, camera.position.x, camera.position.z, state.mode === 'walk');
+  const moving = state.model?.update?.(dt, camera.position.x, camera.position.z, state.mode === 'walk');
+  if (moving) renderer.shadowMap.needsUpdate = true; // a door is swinging
+  if (state.mode === 'walk') avatar.sync(walker, dt);
+  if (state.model) updateLights(dt, state.mode === 'walk' ? camera.position : orbit.target);
+  perfTick(dt);
   if (composer) composer.render(dt); else renderer.render(scene, camera);
   requestAnimationFrame(frame);
 }
@@ -566,4 +682,4 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 
-window.__app = { state, setHome, refreshRecents, usePlan, samplePlan, startWalking, setMode, walker, camera, renderer, orbit };
+window.__app = { perf, avatar, setView, state, setHome, refreshRecents, usePlan, samplePlan, startWalking, setMode, walker, camera, renderer, orbit };
