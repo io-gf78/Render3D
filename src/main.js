@@ -434,7 +434,7 @@ bindSlider('fov', 'oFov', 'fov', (v) => `${Math.round(v)}°`, false)
 function setView(v) {
   state.view = v;
   walker.view = v;
-  $('view').value = v;
+  $('viewSel').value = v;
   $('btnView').textContent = v === 'third' ? '1ª persona' : '3ª persona';
   if (state.mode === 'walk') {
     if (v === 'third') avatar.setHeading(walker.yaw);
@@ -443,7 +443,7 @@ function setView(v) {
   }
   persistMeta();
 }
-$('view').addEventListener('change', (e) => setView(e.target.value));
+$('viewSel').addEventListener('change', (e) => setView(e.target.value));
 $('btnView').addEventListener('click', () => setView(state.view === 'third' ? 'first' : 'third'));
 
 $('btnPanel').addEventListener('click', () => { $('panel').hidden = !$('panel').hidden; });
@@ -491,7 +491,7 @@ function applySavedSettings(saved) {
   $('unit').value = state.settings.unitOverride ?? 'auto';
   if (saved.person) { $('person').value = saved.person; $('person').dispatchEvent(new Event('input')); }
   if (saved.fov) { $('fov').value = saved.fov; $('fov').dispatchEvent(new Event('input')); }
-  if (saved.view) { $('view').value = saved.view; setView(saved.view); }
+  if (saved.view) { $('viewSel').value = saved.view; setView(saved.view); }
   syncing = false;
 }
 
