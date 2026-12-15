@@ -21,6 +21,7 @@ function repoFromLocation() {
 }
 
 export function isInstalledApp() {
+  if (import.meta.env?.VITE_INSTALLED) return true; // build made for the Windows/Android installers
   const ua = navigator.userAgent, loc = location;
   const markers = /Passeggiata3D(Desktop|Android)|Electron\//i.test(ua);   // set by the desktop and Android wrappers
   const androidWebView = /Android/i.test(ua) && /; wv\)/.test(ua);         // any Android WebView (never a normal browser)

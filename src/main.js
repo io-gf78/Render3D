@@ -6,7 +6,6 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { samplePlan } from './plan.js';
@@ -150,7 +149,7 @@ let composer = null;
 let gtao = null;
 let basePR = 1;
 // automatic resolution: lowers the render resolution when frames take too long, raises it back when there is room
-const perf = { enabled: !/noperf/.test(location.search), ratio: 1, acc: 0, n: 0, slow: 0 };
+const perf = { enabled: !/noperf/.test(location.search), ratio: 1, ceiling: 1, acc: 0, n: 0, slow: 0, fast: 0, cool: 0 };
 
 // ------------------------------------------------------------------ quality
 function resolveQuality() {
@@ -176,10 +175,23 @@ function applyQuality() {
     sun.shadow.map = null;
   }
   renderer.shadowMap.type = q === 'low' ? THREE.BasicShadowMap : THREE.PCFShadowMap;
+  applyMaterialCost(q);
   setupComposer(q);
   resize();
   renderer.shadowMap.needsUpdate = true;
   if (state.model) setupLights();
+}
+
+// the clear-coat layer doubles the specular cost of a surface: keep it only on the high level
+function applyMaterialCost(q) {
+  const m = state.materials;
+  if (!m) return;
+  for (const mat of Object.values(m)) {
+    if (!mat?.isMeshPhysicalMaterial) continue;
+    mat.userData.cc ??= mat.clearcoat;
+    const want = q === 'high' ? mat.userData.cc : 0;
+    if (mat.clearcoat !== want) { mat.clearcoat = want; mat.needsUpdate = true; }
+  }
 }
 
 function setupComposer(q) {
@@ -192,10 +204,8 @@ function setupComposer(q) {
     composer.addPass(new RenderPass(scene, camera));
     gtao = new GTAOPass(scene, camera, innerWidth, innerHeight);
     gtao.output = GTAOPass.OUTPUT.Default;
-    gtao.updateGtaoMaterial?.({ radius: 0.6, distanceExponent: 1.5, thickness: 1, scale: 1.2, samples: 12 });
+    gtao.updateGtaoMaterial?.({ radius: 0.6, distanceExponent: 1.5, thickness: 1, scale: 1.2, samples: 8 });
     composer.addPass(gtao);
-    bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.3, 0.6, 3.2);
-    composer.addPass(bloom);
     composer.addPass(new OutputPass());
     composer.addPass(new ShaderPass(VignetteShader));
   } catch (err) {
@@ -343,6 +353,7 @@ function rebuild({ refit = false } = {}) {
     setRepeat(state.materials.ceiling, 0.5);
     state.materials.ceiling.side = THREE.BackSide;
   }
+  applyMaterialCost(state.effectiveQuality);
   disposeModel();
   const model = buildModel(state.plan, state.materials, state.settings);
   state.model = model;
@@ -352,6 +363,7 @@ function rebuild({ refit = false } = {}) {
   lightSpots = collectLightSpots(model);
   addLampFixtures(model);
   setupLights();
+  prewarm();
   updateSun();
   renderer.shadowMap.needsUpdate = true;
   $('btnMode').disabled = false;
@@ -360,6 +372,14 @@ function rebuild({ refit = false } = {}) {
     // keep walking, but make sure we are not stuck inside a new wall
     walker.setColliders(model.colliders);
   }
+}
+
+// compile shaders and upload textures now, so that walking into a new room does not stall the first frame there
+function prewarm() {
+  try {
+    for (const set of state.materials?.textures ?? []) for (const t of Object.values(set)) renderer.initTexture(t);
+    renderer.compileAsync?.(scene, camera).catch(() => {});
+  } catch { /* optional */ }
 }
 
 function scheduleRebuild() {
@@ -737,27 +757,33 @@ addEventListener('drop', (e) => { e.preventDefault(); openFile(e.dataTransfer?.f
 // ------------------------------------------------------------------ automatic resolution
 function perfTick(dt) {
   if (!perf.enabled || state.home || document.hidden) { perf.acc = 0; perf.n = 0; return; }
-  if (dt > 0.25) return; // tab was in the background
+  if (dt > 0.12) return; // a one-off hitch (new room, tab switch): not a sign of a slow device
   perf.acc += dt; perf.n++;
-  if (perf.n < 45) return;
+  if (perf.cool > 0) { perf.cool--; perf.acc = 0; perf.n = 0; return; } // let the frame times settle after a change
+  if (perf.n < 24) return;
   const avg = perf.acc / perf.n;
   perf.acc = 0; perf.n = 0;
   let changed = false;
-  if (avg > 0.024 && perf.ratio > 0.5) { perf.ratio = Math.max(0.5, perf.ratio * 0.82); changed = true; perf.slow = 0; }
-  else if (avg < 0.0185 && perf.ratio < 1) { perf.ratio = Math.min(1, perf.ratio * 1.12); changed = true; }
+  if (avg > 0.021 && perf.ratio > 0.5) { // below ~48 fps: lower the resolution a little
+    perf.ceiling = Math.min(perf.ceiling, perf.ratio * 0.97); // do not climb back to a ratio that was too slow
+    perf.ratio = Math.max(0.5, perf.ratio * 0.86); changed = true; perf.slow = 0;
+  } else if (avg < 0.0145 && perf.ratio < Math.min(1, perf.ceiling)) { // comfortably above 60 fps
+    if (++perf.fast >= 4) { perf.ratio = Math.min(1, perf.ceiling, perf.ratio * 1.08); changed = true; perf.fast = 0; }
+  } else perf.fast = 0;
   // still slow at the lowest resolution: take away the heavy effects (automatic level only)
-  if (avg > 0.03 && perf.ratio <= 0.55 && state.quality === 'auto' && state.autoCap !== 'low') {
+  if (avg > 0.028 && perf.ratio <= 0.6 && state.quality === 'auto' && state.autoCap !== 'low') {
     if (++perf.slow >= 2) {
       state.autoCap = resolveQuality() === 'high' ? 'medium' : 'low';
-      perf.slow = 0; perf.ratio = 0.8;
+      perf.slow = 0; perf.ratio = 0.85; perf.ceiling = 1; perf.cool = 30;
       applyQuality();
       return;
     }
   }
-  if (changed) { renderer.setPixelRatio(basePR * perf.ratio); resize(); }
+  if (changed) { renderer.setPixelRatio(basePR * perf.ratio); resize(); perf.cool = 20; }
 }
 
 // ------------------------------------------------------------------ loop
+let frameNo = 0;
 const timer = new THREE.Timer();
 function frame() {
   timer.update();
@@ -765,7 +791,7 @@ function frame() {
   if (state.mode === 'walk') walker.update(dt);
   else orbit.update();
   const moving = state.model?.update?.(dt, camera.position.x, camera.position.z, state.mode === 'walk');
-  if (moving) renderer.shadowMap.needsUpdate = true; // a door is swinging
+  if (moving && (frameNo++ & 1) === 0) renderer.shadowMap.needsUpdate = true; // a door is swinging (every other frame)
   if (state.mode === 'walk') avatar.sync(walker, dt);
   if (state.model) updateLights(dt, state.mode === 'walk' ? camera.position : orbit.target);
   perfTick(dt);
