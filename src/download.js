@@ -21,7 +21,12 @@ function repoFromLocation() {
 }
 
 export function isInstalledApp() {
-  return !!(window.Capacitor?.isNativePlatform?.() || /Electron/i.test(navigator.userAgent) || matchMedia('(display-mode: standalone)').matches || navigator.standalone);
+  const ua = navigator.userAgent, loc = location;
+  const markers = /Passeggiata3D(Desktop|Android)|Electron\//i.test(ua);   // set by the desktop and Android wrappers
+  const androidWebView = /Android/i.test(ua) && /; wv\)/.test(ua);         // any Android WebView (never a normal browser)
+  const wrapperHost = (loc.hostname === '127.0.0.1' && loc.port === '47831') || (loc.protocol === 'https:' && loc.hostname === 'localhost' && !loc.port);
+  const pwa = (() => { try { return matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches || matchMedia('(display-mode: window-controls-overlay)').matches; } catch { return false; } })();
+  return !!(window.Capacitor?.isNativePlatform?.() || window.Capacitor?.getPlatform?.() === 'android' || markers || androidWebView || wrapperHost || pwa || navigator.standalone || /[?&]app=1\b/.test(loc.search));
 }
 
 const fmtMB = (b) => `${(b / 1048576).toFixed(b > 1e8 ? 0 : 1)} MB`;

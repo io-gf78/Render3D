@@ -3,5 +3,6 @@
   "appName": "Passeggiata 3D",
   "webDir": "www",
   "backgroundColor": "#11151b",
-  "server": { "androidScheme": "https" }
+  "server": { "androidScheme": "https" },
+  "android": { "appendUserAgent": "Passeggiata3DAndroid" }
 }

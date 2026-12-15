@@ -6,6 +6,9 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { Sky } from 'three/addons/objects/Sky.js';
 import { samplePlan } from './plan.js';
 import { buildModel, DEFAULT_SETTINGS } from './builder.js';
 import { createMaterials } from './materials.js';
@@ -63,9 +66,55 @@ scene.add(sun, sun.target);
 const hemi = new THREE.HemisphereLight(0xdfeaff, 0x8a7f72, 0.5);
 scene.add(hemi);
 
+// Physically based sky (Preetham): drawn once into a small cube map that serves as the background
+const skyMesh = new Sky();
+skyMesh.scale.setScalar(1000);
+const skyScene = new THREE.Scene();
+skyScene.add(skyMesh);
+let skyRT = null, skyTimer = 0;
+function refreshSky(dir, low) {
+  const u = skyMesh.material.uniforms;
+  u.turbidity.value = 3 + (1 - low) * 5;
+  u.rayleigh.value = 1.2 + (1 - low) * 1.3;
+  u.mieCoefficient.value = 0.004;
+  u.mieDirectionalG.value = 0.82;
+  u.sunPosition.value.copy(dir);
+  clearTimeout(skyTimer);
+  skyTimer = setTimeout(() => {
+    const rt = pmrem.fromScene(skyScene, 0, 0.1, 2000);
+    skyRT?.dispose();
+    skyRT = rt;
+    scene.background = rt.texture;
+    scene.backgroundIntensity = 0.55;
+  }, 60);
+}
+
+// ground: mottled lawn / paving so the horizon is not a flat colour
+function groundTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#7b8570'; g.fillRect(0, 0, 256, 256);
+  const img = g.getImageData(0, 0, 256, 256);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const n = (Math.random() - 0.5) * 34;
+    img.data[i] += n * 0.9; img.data[i + 1] += n; img.data[i + 2] += n * 0.7;
+  }
+  g.putImageData(img, 0, 0);
+  for (let k = 0; k < 900; k++) {
+    g.fillStyle = `rgba(${60 + Math.random() * 40},${80 + Math.random() * 50},${40 + Math.random() * 30},0.18)`;
+    g.fillRect(Math.random() * 256, Math.random() * 256, 1 + Math.random() * 3, 2 + Math.random() * 6);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(700, 700);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
 const ground = new THREE.Mesh(
-  new THREE.CircleGeometry(300, 64).rotateX(-Math.PI / 2),
-  new THREE.MeshStandardMaterial({ color: 0x6f7a68, roughness: 1 }),
+  new THREE.CircleGeometry(2500, 64).rotateX(-Math.PI / 2),
+  new THREE.MeshStandardMaterial({ map: groundTexture(), roughness: 1 }),
 );
 ground.position.y = -0.02;
 ground.receiveShadow = true;
@@ -91,6 +140,12 @@ const walker = new Walker(camera, canvas, {
 const avatar = createAvatar();
 scene.add(avatar.root);
 
+const VignetteShader = {
+  uniforms: { tDiffuse: { value: null }, strength: { value: 0.28 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+  fragmentShader: 'uniform sampler2D tDiffuse; uniform float strength; varying vec2 vUv; void main(){ vec4 c = texture2D(tDiffuse, vUv); vec2 d = vUv - 0.5; float v = smoothstep(0.75, 0.2, length(d * vec2(1.0, 0.85))); c.rgb *= mix(1.0 - strength, 1.0, v); gl_FragColor = c; }',
+};
+let bloom = null;
 let composer = null;
 let gtao = null;
 let basePR = 1;
@@ -129,16 +184,20 @@ function applyQuality() {
 
 function setupComposer(q) {
   composer?.dispose?.();
-  composer = null; gtao = null;
+  composer = null; gtao = null; bloom = null;
   if (q !== 'high') return;
   try {
-    composer = new EffectComposer(renderer);
+    const rt = new THREE.WebGLRenderTarget(innerWidth, innerHeight, { type: THREE.HalfFloatType, samples: 4 });
+    composer = new EffectComposer(renderer, rt);
     composer.addPass(new RenderPass(scene, camera));
     gtao = new GTAOPass(scene, camera, innerWidth, innerHeight);
     gtao.output = GTAOPass.OUTPUT.Default;
     gtao.updateGtaoMaterial?.({ radius: 0.6, distanceExponent: 1.5, thickness: 1, scale: 1.2, samples: 12 });
     composer.addPass(gtao);
+    bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.3, 0.6, 3.2);
+    composer.addPass(bloom);
     composer.addPass(new OutputPass());
+    composer.addPass(new ShaderPass(VignetteShader));
   } catch (err) {
     console.warn('Ambient occlusion non disponibile, uso il rendering base.', err);
     composer = null; gtao = null;
@@ -182,7 +241,11 @@ function updateSun() {
   sun.color.setHex(0xffb878).lerp(new THREE.Color(0xfff3e0), low);
   sun.intensity = 1.8 + low * 2.4;
   const sky = new THREE.Color(0xf0a878).lerp(new THREE.Color(0x9cc7ef), low);
-  scene.background = sky;
+  scene.background ??= sky;
+  refreshSky(dir, low);
+  const haze = new THREE.Color(0xd9b79a).lerp(new THREE.Color(0xbcd3e8), low);
+  const fogFar = Math.max(420, radius * 9);
+  scene.fog = new THREE.Fog(haze, fogFar * 0.22, fogFar);
   hemi.color.copy(sky).lerp(new THREE.Color(0xffffff), 0.5);
   renderer.shadowMap.needsUpdate = true;
 }
@@ -233,6 +296,23 @@ function setupLights() {
   }
   lightTimer = 1; // reassign on the next frame
 }
+const lampGeo = new THREE.CylinderGeometry(0.17, 0.2, 0.035, 24);
+const lampMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffe9c4, emissiveIntensity: 5, roughness: 0.4 });
+const lampRim = new THREE.MeshStandardMaterial({ color: 0xe8e8e8, roughness: 0.5, metalness: 0.2 });
+function addLampFixtures(model) {
+  if (!lightSpots.length) return;
+  const n = Math.min(lightSpots.length, 600);
+  const disc = new THREE.InstancedMesh(lampGeo, lampMat, n);
+  const rim = new THREE.InstancedMesh(new THREE.TorusGeometry(0.2, 0.012, 8, 24).rotateX(Math.PI / 2), lampRim, n);
+  const m = new THREE.Matrix4();
+  for (let i = 0; i < n; i++) {
+    m.makeTranslation(lightSpots[i].x, model.wallHeight - 0.025, lightSpots[i].z);
+    disc.setMatrixAt(i, m);
+    rim.setMatrixAt(i, m);
+  }
+  disc.frustumCulled = rim.frustumCulled = false;
+  model.group.add(disc, rim);
+}
 let lightTimer = 0;
 function updateLights(dt, focus, snap = false) {
   if (!roomLights.children.length) return;
@@ -270,6 +350,7 @@ function rebuild({ refit = false } = {}) {
   walker.setColliders(model.colliders);
 
   lightSpots = collectLightSpots(model);
+  addLampFixtures(model);
   setupLights();
   updateSun();
   renderer.shadowMap.needsUpdate = true;
@@ -293,7 +374,7 @@ function fitOverview() {
   const r = Math.max(s.x, s.z, 6);
   orbit.target.copy(c);
   camera.position.set(c.x + r * 0.55, r * 0.95, c.z + r * 0.95);
-  camera.near = 0.1; camera.far = r * 40;
+  camera.near = 0.1; camera.far = Math.max(r * 40, 3000);
   camera.updateProjectionMatrix();
   orbit.update();
   marker.visible = false;
@@ -304,7 +385,7 @@ function setMode(mode) {
   state.mode = mode;
   const btn = $('btnMode');
   orbit.enabled = mode === 'overview' || mode === 'pick';
-  $('crosshair').hidden = mode !== 'walk';
+  $('crosshair').hidden = mode !== 'walk' || state.view === 'third';
   if (mode === 'walk') {
     btn.textContent = 'Vista dall’alto';
     ground.visible = true;
@@ -436,6 +517,7 @@ function setView(v) {
   walker.view = v;
   $('viewSel').value = v;
   $('btnView').textContent = v === 'third' ? '1ª persona' : '3ª persona';
+  $('crosshair').hidden = state.mode !== 'walk' || v === 'third';
   if (state.mode === 'walk') {
     if (v === 'third') avatar.setHeading(walker.yaw);
     walker.update(0);
@@ -444,6 +526,14 @@ function setView(v) {
   persistMeta();
 }
 $('viewSel').addEventListener('change', (e) => setView(e.target.value));
+function setGender(g) {
+  state.gender = g === 'female' ? 'female' : 'male';
+  $('gender').value = state.gender;
+  avatar.setGender(state.gender);
+  try { localStorage.setItem('p3d.gender', state.gender); } catch { /* private mode */ }
+}
+$('gender').addEventListener('change', (e) => setGender(e.target.value));
+try { setGender(localStorage.getItem('p3d.gender') || 'male'); } catch { setGender('male'); }
 $('btnView').addEventListener('click', () => setView(state.view === 'third' ? 'first' : 'third'));
 
 $('btnPanel').addEventListener('click', () => { $('panel').hidden = !$('panel').hidden; });
@@ -456,6 +546,20 @@ function showStatus(text, error = false) {
   s.classList.toggle('error', error);
 }
 
+function renderReport(plan) {
+  const box = $('report');
+  const r = plan.report;
+  if (!box) return;
+  box.textContent = '';
+  if (!r) return;
+  const add = (cls, text) => { const d = document.createElement('div'); d.className = cls; d.textContent = text; box.appendChild(d); };
+  add('rep-line', `Formato: ${r.version || 'n.d.'} · ${r.entities} entità lette`);
+  if (r.counts?.length) add('rep-line', r.counts.map((c) => `${c.type} ${c.n}`).join(' · '));
+  if (r.ignored?.length) add('rep-line rep-warn', 'Non convertite: ' + r.ignored.map((c) => `${c.type} ${c.n}`).join(', '));
+  for (const w of r.warnings ?? []) add('rep-line ' + (w.level === 'warn' || w.level === 'error' ? 'rep-warn' : ''), (w.level === 'info' ? 'ℹ ' : '⚠ ') + w.text);
+  if (!(r.warnings ?? []).length) add('rep-line rep-ok', '✓ Nessuna anomalia rilevata nella lettura.');
+}
+
 function usePlan(plan, label, opts = {}) {
   state.plan = plan;
   state.label = opts.background ? null : label;
@@ -464,6 +568,7 @@ function usePlan(plan, label, opts = {}) {
   if (opts.settings) applySavedSettings(opts.settings);
   else { state.settings.unitOverride = 'auto'; $('unit').value = 'auto'; }
   renderLayers();
+  renderReport(plan);
   setMode('overview');
   rebuild({ refit: true });
   setHome(!!opts.background);
@@ -682,4 +787,4 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 
-window.__app = { perf, avatar, setView, state, setHome, refreshRecents, usePlan, samplePlan, startWalking, setMode, walker, camera, renderer, orbit };
+window.__app = { perf, avatar, setGender, setView, state, setHome, refreshRecents, usePlan, samplePlan, startWalking, setMode, walker, camera, renderer, orbit };

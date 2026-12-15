@@ -1,5 +1,5 @@
 // Minimal offline support: cache what the app loads (code, LibreDWG wasm) and serve it when offline.
-const CACHE = 'walkthrough3d-v4';
+const CACHE = 'walkthrough3d-v5';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());

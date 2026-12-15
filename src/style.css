@@ -139,3 +139,7 @@ body.is-home #home { display: block; }
 .layer-row .eye { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .layer-row .eye input { width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
 .layer-row.off .name, .layer-row.off .meta { opacity: .45; text-decoration: line-through; }
+
+#report .rep-line{margin:4px 0;font-size:12px;line-height:1.4}
+#report .rep-warn{color:#f0b45a}
+#report .rep-ok{color:#8fd19e}

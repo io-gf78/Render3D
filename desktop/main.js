@@ -2,6 +2,7 @@
 // from a tiny local server on a fixed port, so that the browser storage (recent projects) is kept between
 // launches and WebAssembly is served with the right type.
 const { app, BrowserWindow, shell } = require('electron');
+app.userAgentFallback = app.userAgentFallback + ' Passeggiata3DDesktop';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');

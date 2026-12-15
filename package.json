@@ -8,7 +8,8 @@
     "dev": "npm run copy-wasm && vite --host",
     "build": "npm run copy-wasm && vite build && node scripts/prune-dist.mjs",
     "preview": "vite preview --host",
-    "test:parse": "node scripts/test-parse.mjs"
+    "test:parse": "node scripts/test-parse.mjs",
+    "test:suite": "node scripts/test-dxf-suite.mjs"
   },
   "dependencies": {
     "@mlightcad/libredwg-web": "^0.9.11",

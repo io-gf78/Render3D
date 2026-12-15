@@ -49,6 +49,59 @@ function arcPoints(cx, cy, r, a0, a1, steps) {
   return pts;
 }
 
+function ellipsePoints(e) {
+  const c = e.center, M = e.majorAxisEndPoint;
+  const r = e.axisRatio || 1;
+  const mx = M.x, my = M.y;
+  const nx = -my * r, ny = mx * r; // minor axis (normal along +Z)
+  let a0 = e.startAngle ?? 0, a1 = e.endAngle ?? TWO_PI;
+  if (Math.abs(a1 - a0) < 1e-9 || Math.abs(a1 - a0 - TWO_PI) < 1e-6) { a0 = 0; a1 = TWO_PI; }
+  let sweep = a1 - a0;
+  while (sweep <= 0) sweep += TWO_PI;
+  const n = Math.max(8, Math.ceil((48 * sweep) / TWO_PI));
+  const pts = [];
+  for (let i = 0; i <= n; i++) {
+    const t = a0 + (sweep * i) / n;
+    pts.push([c.x + mx * Math.cos(t) + nx * Math.sin(t), c.y + my * Math.cos(t) + ny * Math.sin(t)]);
+  }
+  return { pts, closed: sweep >= TWO_PI - 1e-6 };
+}
+
+// B-spline (optionally rational) sampled with de Boor's algorithm.
+function splinePoints(e) {
+  const fit = e.fitPoints ?? [];
+  const ctrl = e.controlPoints ?? [];
+  const deg = e.degree || 3;
+  const knots = e.knots ?? [];
+  if (ctrl.length > deg && knots.length === ctrl.length + deg + 1) {
+    const w = e.weights?.length === ctrl.length ? e.weights : null;
+    const lo = knots[deg], hi = knots[ctrl.length];
+    const n = Math.max(24, ctrl.length * 10);
+    const pts = [];
+    for (let i = 0; i <= n; i++) {
+      const u = i === n ? hi - 1e-9 : lo + ((hi - lo) * i) / n;
+      let k = deg;
+      while (k < ctrl.length - 1 && u >= knots[k + 1]) k++;
+      const d = [];
+      for (let j = 0; j <= deg; j++) {
+        const pnt = ctrl[j + k - deg], wt = w ? w[j + k - deg] : 1;
+        d.push([pnt.x * wt, pnt.y * wt, wt]);
+      }
+      for (let r = 1; r <= deg; r++) {
+        for (let j = deg; j >= r; j--) {
+          const den = knots[j + 1 + k - r] - knots[j + k - deg];
+          const al = den === 0 ? 0 : (u - knots[j + k - deg]) / den;
+          d[j] = [(1 - al) * d[j - 1][0] + al * d[j][0], (1 - al) * d[j - 1][1] + al * d[j][1], (1 - al) * d[j - 1][2] + al * d[j][2]];
+        }
+      }
+      pts.push([d[deg][0] / d[deg][2], d[deg][1] / d[deg][2]]);
+    }
+    return pts;
+  }
+  const src = fit.length > 1 ? fit : ctrl;
+  return src.map((q) => [q.x, q.y]);
+}
+
 // Polyline vertices with bulges -> dense point list.
 function expandBulges(verts, closed) {
   const out = [];
@@ -192,15 +245,25 @@ export function extractPlan(db, opts = {}) {
     }
   };
 
+  // what was read, what was ignored (for the reading report)
+  const counts = new Map();   // type -> entities used
+  const ignored = new Map();  // type -> entities not turned into geometry
+  const missingBlocks = new Set();
+  let hiddenEntities = 0, deepBlocks = 0;
+  const bump = (map, t) => map.set(t, (map.get(t) ?? 0) + 1);
+  const ANNOTATION = new Set(['TEXT', 'MTEXT', 'DIMENSION', 'DIMENSION_LINEAR', 'DIMENSION_ALIGNED', 'DIMENSION_ANGULAR', 'DIMENSION_RADIUS', 'DIMENSION_DIAMETER', 'DIMENSION_ORDINATE', 'LEADER', 'MULTILEADER', 'ATTRIB', 'ATTDEF', 'POINT', 'HATCH', 'WIPEOUT', 'VIEWPORT', 'IMAGE', 'TOLERANCE', 'TABLE', 'ARC_DIMENSION', 'LARGE_RADIAL_DIMENSION']);
+  const mirrorX = (pts, ez) => (ez < 0 ? pts.map(([x, y]) => [-x, y]) : pts);
+
   const walk = (entities, m, via, depth) => {
     for (const e of entities) {
       if (e.isInPaperSpace) continue;
-      if (e.isVisible === false) continue;
+      if (e.isVisible === false) { hiddenEntities++; continue; }
       // Content of a block takes the layer of the INSERT that placed it (a block on MOBILI is furniture
       // even if its lines were drawn on another layer).
       const layer = via ?? e.layer ?? '0';
       if (layerInfo.get(layer)?.off) continue;
-      const ez = e.extrusionDirection?.z ?? 1;
+      const ez = e.extrusionDirection?.z ?? e.normal?.z ?? 1;
+      if (depth === 0) bump(counts, e.type);
 
       switch (e.type) {
         case 'LINE':
@@ -211,7 +274,7 @@ export function extractPlan(db, opts = {}) {
           // DXF stores "closed" as bit 1, the DWG binary format as bit 512 (LibreDWG keeps the DWG value).
           const closed = !!(e.flag & 1) || !!(e.flag & 512);
           if (e.vertices?.length > 1) {
-            const pp = expandBulges(e.vertices, closed);
+            const pp = mirrorX(expandBulges(e.vertices, closed), ez);
             pushPoly(layer, pp, closed, m, e.vertices.some((v) => Math.abs(v.bulge || 0) > 1e-6));
             if (depth === 0) loose.push({ layer, t: 'P', pts: pp, closed });
           }
@@ -220,7 +283,7 @@ export function extractPlan(db, opts = {}) {
         case 'POLYLINE2D': {
           const closed = !!(e.flag & 1);
           if (e.vertices?.length > 1) {
-            const pp = expandBulges(e.vertices, closed);
+            const pp = mirrorX(expandBulges(e.vertices, closed), ez);
             pushPoly(layer, pp, closed, m, e.vertices.some((v) => Math.abs(v.bulge || 0) > 1e-6));
             if (depth === 0) loose.push({ layer, t: 'P', pts: pp, closed });
           }
@@ -248,25 +311,67 @@ export function extractPlan(db, opts = {}) {
           break;
         }
         case 'CIRCLE': {
-          const pts = arcPoints(e.center.x, e.center.y, e.radius, 0, TWO_PI, 24);
+          const pts = mirrorX(arcPoints(e.center.x, e.center.y, e.radius, 0, TWO_PI, 24), ez);
           pts.pop();
           pushPoly(layer, pts, true, m, true);
-          if (depth === 0) loose.push({ layer, t: 'C', c: [e.center.x, e.center.y], r: e.radius });
+          if (depth === 0) loose.push({ layer, t: 'C', c: [ez < 0 ? -e.center.x : e.center.x, e.center.y], r: e.radius });
+          break;
+        }
+        case 'ELLIPSE': {
+          const { pts, closed } = ellipsePoints(e);
+          const q = mirrorX(pts, ez);
+          if (closed) q.pop();
+          pushPoly(layer, q, closed, m, true);
+          break;
+        }
+        case 'SPLINE': {
+          const pts = mirrorX(splinePoints(e), ez);
+          if (pts.length > 1) pushPoly(layer, pts, !!(e.flag & 1) && pts.length > 2, m, true);
+          else bump(ignored, 'SPLINE');
+          break;
+        }
+        case 'SOLID':
+        case 'TRACE': {
+          // filled quadrilateral (corners are stored in "bow tie" order)
+          const c = [e.corner1, e.corner2, e.corner4 ?? e.corner3, e.corner3].filter(Boolean).map((q) => [q.x, q.y]);
+          if (c.length >= 3) pushPoly(layer, mirrorX(c, ez), true, m);
+          break;
+        }
+        case 'POLYLINE3D': {
+          if (e.vertices?.length > 1) pushPoly(layer, e.vertices.map((v) => [v.x ?? v.vertex?.x ?? 0, v.y ?? v.vertex?.y ?? 0]), !!(e.flag & 1), m);
           break;
         }
         case 'INSERT': {
           const def = blocks.get(e.name);
+          if (!def && e.name && !/^\*/.test(e.name)) missingBlocks.add(e.name);
           const base = def?.base ?? [0, 0];
-          const im = mul(m, mul(insertMatrix(e), [1, 0, 0, 1, -base[0], -base[1]]));
           stat(layer).inserts++;
-          if (depth === 0) {
-            inserts.push({ layer, name: e.name ?? '', m: im });
-            if (def && !blockGeom[e.name]) blockGeom[e.name] = collectBlock(def.entities, blocks);
+          // MINSERT: a grid of copies
+          const cols = Math.max(1, e.columnCount || 1), rows = Math.max(1, e.rowCount || 1);
+          const r0 = ang(e.rotation), cs = Math.cos(r0), sn = Math.sin(r0);
+          const ocs = ez < 0 ? [-1, 0, 0, 1, 0, 0] : IDENT; // block placed in a mirrored coordinate system
+          for (let rr = 0; rr < rows; rr++) {
+            for (let cc = 0; cc < cols; cc++) {
+              const dx = cc * (e.columnSpacing || 0), dy = rr * (e.rowSpacing || 0);
+              const one = insertMatrix(e);
+              // the grid spacing is measured along the rotated insertion axes
+              one[4] += cs * dx - sn * dy;
+              one[5] += sn * dx + cs * dy;
+              const im = mul(m, mul(ocs, mul(one, [1, 0, 0, 1, -base[0], -base[1]])));
+              if (depth === 0) {
+                inserts.push({ layer, name: e.name ?? '', m: im });
+                if (def && !blockGeom[e.name]) blockGeom[e.name] = collectBlock(def.entities, blocks);
+              }
+              if (def) {
+                if (depth < 6) walk(def.entities, im, via ?? layer, depth + 1);
+                else deepBlocks++;
+              }
+            }
           }
-          if (def && depth < 4) walk(def.entities, im, via ?? layer, depth + 1);
           break;
         }
         default:
+          if (depth === 0) { counts.delete(e.type); bump(ignored, e.type); }
           break;
       }
     }
@@ -302,7 +407,34 @@ export function extractPlan(db, opts = {}) {
   }
   layers.sort((a, b) => b.segs - a.segs);
 
-  return { segments, outlines, inserts, arcs, loose: looseKept, blocks: blockGeom, layers, scale, unitsGuessed, bbox, sourceUnits: db.header?.INSUNITS ?? 0 };
+  // ---- reading report: what was understood, what was left out, anything suspicious
+  const warnings = [];
+  const warn = (level, text) => warnings.push({ level, text });
+  const ignoredList = [...ignored.entries()].sort((a, b) => b[1] - a[1]).map(([type, n]) => ({ type, n }));
+  const geomIgnored = ignoredList.filter((i) => !ANNOTATION.has(i.type));
+  const totalRead = [...counts.values()].reduce((a, b) => a + b, 0);
+  if (!segments.length) {
+    warn('error', 'Nel disegno non ho trovato linee nello spazio modello (forse il disegno è solo nello spazio carta o i layer sono spenti).');
+  }
+  if (opts.version && opts.versionNote) warn('info', opts.versionNote);
+  if (unitsGuessed) warn('warn', `Il file non indica le unità di misura: le ho stimate dalle dimensioni (${scale === 1 ? 'metri' : scale === 0.01 ? 'centimetri' : 'millimetri'}). Controlla la sezione Misure.`);
+  const sizeM = size * scale;
+  if (segments.length && (sizeM < 4 || sizeM > 2500)) warn('warn', `Il disegno misura circa ${sizeM < 10 ? sizeM.toFixed(1) : Math.round(sizeM)} m: se non è plausibile, cambia l’unità in Impostazioni → Misure.`);
+  if (geomIgnored.length) warn('warn', `Elementi non letti (geometria 3D o speciale): ${geomIgnored.map((i) => `${i.type} ×${i.n}`).join(', ')}.`);
+  if (missingBlocks.size) warn('warn', `${missingBlocks.size} blocchi richiamati ma senza definizione nel file (riferimenti esterni mancanti?): ${[...missingBlocks].slice(0, 5).join(', ')}${missingBlocks.size > 5 ? '…' : ''}.`);
+  if (deepBlocks) warn('warn', `${deepBlocks} blocchi annidati oltre il sesto livello non sono stati letti.`);
+  const offLayers = [...layerInfo.entries()].filter(([, v]) => v.off).length;
+  if (offLayers) warn('info', `${offLayers} layer spenti o congelati nel file non vengono mostrati.`);
+  if (hiddenEntities) warn('info', `${hiddenEntities} elementi nascosti nel file sono stati saltati.`);
+  const report = {
+    version: opts.version ?? null,
+    entities: totalRead,
+    counts: [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([type, n]) => ({ type, n })),
+    ignored: ignoredList,
+    warnings,
+  };
+
+  return { segments, outlines, inserts, arcs, loose: looseKept, blocks: blockGeom, layers, scale, unitsGuessed, bbox, sourceUnits: db.header?.INSUNITS ?? 0, report };
 }
 
 // ---- Demo plan (no DWG needed): a small flat, already in metres ----
@@ -344,7 +476,7 @@ export function samplePlan() {
       { name: 'A-DOOR', segs: 2, closed: 0, inserts: 0, role: 'door' },
       { name: 'A-AREA', segs: 0, closed: 4, inserts: 0, role: 'room' },
     ],
-    scale: 1, unitsGuessed: false, sourceUnits: 6,
+    scale: 1, unitsGuessed: false, sourceUnits: 6, report: { version: null, entities: segments.length, counts: [], ignored: [], warnings: [] },
     bbox: { minX: -0.15, minY: -0.15, maxX: 10.15, maxY: 7.15 },
   };
 }
